@@ -1,0 +1,7 @@
+comment = 'pg_synod: Raft-backed single-primary high availability for PostgreSQL'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'pg_synod'
+schema = synod
+relocatable = false
+superuser = true
+trusted = false

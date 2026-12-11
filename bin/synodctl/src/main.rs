@@ -1,0 +1,504 @@
+//! synodctl: the pg_synod command-line tool.
+//!
+//! All decision logic lives in the pg_synod extension. synodctl only does what cannot run
+//! inside the postmaster:
+//! - `preflight`: runs as systemd `ExecStartPre`; when the worker asked for a rewind it runs
+//!   pg_rewind against the primary and leaves the node ready to start as a standby;
+//! - `clone`: creates the data directory of a new member from an existing one;
+//! - `witness`: runs a vote-only Raft member that has no PostgreSQL;
+//! - `status`: shows the cluster as one member sees it, with a health verdict;
+//! - `conninfo`: prints a multi-host libpq connection string over the members.
+
+mod clone;
+mod preflight;
+mod status;
+mod witness;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+const USAGE: &str = "\
+usage: synodctl <command> [options]
+
+commands:
+  preflight -D <pgdata> [--pg-rewind <path>] [--pg-basebackup <path>]
+              run before the postmaster starts: rewind the data directory, or copy it
+              afresh from the primary, if the pg_synod worker asked for it; a failed
+              rewind falls back to a fresh copy unless synod.auto_reclone is off
+              (pgdata defaults to $PGDATA)
+  clone -D <pgdata> --source <conninfo> --node-id <id> --node-name <name>
+        --local-address <host:port> --replication-conninfo <conninfo>
+        [--set <name>=<value>]... [--pg-basebackup <path>]
+              create a new member's data directory from an existing member; then start
+              the server and run SELECT synod.join()
+  witness --node-id <id> --node-name <name> --listen <host:port> --data-dir <dir>
+          [--advertise <host:port>] [--seed <host:port>]... [--http <host:port>]
+          [--lease-time <ms>] [--failover-timeout <ms>] [TLS]
+              run a vote-only Raft member without PostgreSQL until SIGINT/SIGTERM; joins
+              through a seed on its first start. Lease and failover timing must match the
+              data members' synod.lease_time and synod.failover_timeout
+  status [--address <host:port> | -D <pgdata>] [--json] [TLS]
+              show cluster status as seen by the member at host:port, or by the one
+              whose synod.local_address is set in pgdata (default $PGDATA); exit code
+              0 healthy, 1 degraded, 2 bad usage, 3 unreachable
+  conninfo [--address <host:port> | -D <pgdata>] [TLS]
+           [--target primary|standby|prefer-standby|any] [--dbname <db>] [--user <user>]
+           [--connect-timeout <s>] [--load-balance] [--uri] [--zone <zone>]
+              print a multi-host libpq connection string over the data members, with
+              target_session_attrs for the target (default primary) and connect_timeout
+              (default 3, 0 for none); --load-balance adds load_balance_hosts=random
+              (libpq 16+); --zone tries members in the client's zone first
+
+TLS: --tls-ca <file> --tls-cert <file> --tls-key <file>
+              mutual TLS with the cluster; with -D, synod.tls_* are read from pgdata
+              when these are not given";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("-h" | "--help") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("preflight") => preflight_command(&args[1..]),
+        Some("clone") => clone_command(&args[1..]),
+        Some("status") => status_command(&args[1..]),
+        Some("conninfo") => conninfo_command(&args[1..]),
+        Some("witness") => witness_command(&args[1..]),
+        Some(other) => {
+            eprintln!("unknown command: {other}\n\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn preflight_command(args: &[String]) -> ExitCode {
+    let mut pgdata = std::env::var_os("PGDATA").map(PathBuf::from);
+    let mut pg_rewind = PathBuf::from("pg_rewind");
+    let mut pg_basebackup = PathBuf::from("pg_basebackup");
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match (arg.as_str(), args.next()) {
+            ("-D" | "--pgdata", Some(value)) => pgdata = Some(value.into()),
+            ("--pg-rewind", Some(value)) => pg_rewind = value.into(),
+            ("--pg-basebackup", Some(value)) => pg_basebackup = value.into(),
+            _ => {
+                eprintln!("synodctl preflight: bad arguments\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let Some(pgdata) = pgdata else {
+        eprintln!("synodctl preflight: no data directory; pass -D or set PGDATA");
+        return ExitCode::from(2);
+    };
+    let auto_reclone = status::config_setting(&pgdata, "synod.auto_reclone")
+        .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
+    let options = preflight::Options {
+        pgdata,
+        pg_rewind,
+        pg_basebackup,
+        auto_reclone,
+    };
+    match preflight::run(&options) {
+        Ok(preflight::Outcome::NothingToDo) => ExitCode::SUCCESS,
+        Ok(preflight::Outcome::Rewound { source }) => {
+            println!("synodctl preflight: rewound from {source}; the node will start as a standby");
+            ExitCode::SUCCESS
+        }
+        Ok(preflight::Outcome::Recloned { source }) => {
+            println!(
+                "synodctl preflight: copied the data afresh from {source}; the node will start as a standby"
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("synodctl preflight: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn clone_command(args: &[String]) -> ExitCode {
+    let usage_error = |message: &str| {
+        eprintln!("synodctl clone: {message}\n\n{USAGE}");
+        ExitCode::from(2)
+    };
+    let mut pgdata = std::env::var_os("PGDATA").map(PathBuf::from);
+    let (mut source, mut node_id, mut node_name) = (None, None, None);
+    let (mut local_address, mut replication_conninfo) = (None, None);
+    let mut settings = Vec::new();
+    let mut pg_basebackup = PathBuf::from("pg_basebackup");
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let Some(value) = args.next() else {
+            return usage_error(&format!("{arg} needs a value"));
+        };
+        match arg.as_str() {
+            "-D" | "--pgdata" => pgdata = Some(value.into()),
+            "--source" => source = Some(value.clone()),
+            "--node-id" => match value.parse() {
+                Ok(id) => node_id = Some(id),
+                Err(_) => return usage_error(&format!("--node-id {value:?} is not a number")),
+            },
+            "--node-name" => node_name = Some(value.clone()),
+            "--local-address" => local_address = Some(value.clone()),
+            "--replication-conninfo" => replication_conninfo = Some(value.clone()),
+            "--set" => match value.split_once('=') {
+                Some((name, v)) => settings.push((name.to_owned(), v.to_owned())),
+                None => return usage_error(&format!("--set {value:?} is not name=value")),
+            },
+            "--pg-basebackup" => pg_basebackup = value.into(),
+            other => return usage_error(&format!("unknown option {other}")),
+        }
+    }
+    let (
+        Some(pgdata),
+        Some(source),
+        Some(node_id),
+        Some(node_name),
+        Some(local_address),
+        Some(replication_conninfo),
+    ) = (
+        pgdata,
+        source,
+        node_id,
+        node_name,
+        local_address,
+        replication_conninfo,
+    )
+    else {
+        return usage_error(
+            "-D, --source, --node-id, --node-name, --local-address and --replication-conninfo are required",
+        );
+    };
+    let options = clone::Options {
+        pgdata,
+        source,
+        node_id,
+        node_name,
+        local_address,
+        replication_conninfo,
+        settings,
+        pg_basebackup,
+    };
+    match clone::run(&options) {
+        Ok(report) => {
+            for warning in &report.warnings {
+                eprintln!("synodctl clone: warning: {warning}");
+            }
+            println!(
+                "synodctl clone: created {} for member {} ({}); start the server, then run \
+                 SELECT synod.join()",
+                options.pgdata.display(),
+                options.node_id,
+                options.node_name
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("synodctl clone: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `--tls-ca`, `--tls-cert` and `--tls-key`, when given.
+#[derive(Default)]
+struct TlsFlags {
+    ca: Option<PathBuf>,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+}
+
+impl TlsFlags {
+    /// Takes `arg` if it is a TLS flag; returns whether it did.
+    fn take(&mut self, arg: &str, value: &str) -> bool {
+        let slot = match arg {
+            "--tls-ca" => &mut self.ca,
+            "--tls-cert" => &mut self.cert,
+            "--tls-key" => &mut self.key,
+            _ => return false,
+        };
+        *slot = Some(value.into());
+        true
+    }
+
+    fn given(&self) -> bool {
+        self.ca.is_some() || self.cert.is_some() || self.key.is_some()
+    }
+
+    fn transport(&self) -> Result<consensus::Transport, String> {
+        consensus::Transport::from_files(
+            self.ca.as_deref(),
+            self.cert.as_deref(),
+            self.key.as_deref(),
+        )
+    }
+}
+
+/// How to reach a member: `--address`, or `-D` (default $PGDATA) naming a data directory whose
+/// configuration has synod.local_address and the synod.tls_* files, plus TLS flags.
+struct Contact {
+    address: Option<String>,
+    pgdata: Option<PathBuf>,
+    tls: TlsFlags,
+}
+
+impl Contact {
+    fn new() -> Self {
+        Contact {
+            address: None,
+            pgdata: std::env::var_os("PGDATA").map(PathBuf::from),
+            tls: TlsFlags::default(),
+        }
+    }
+
+    /// Takes `arg` and its value if it is a contact option; returns whether it did.
+    fn take(&mut self, arg: &str, value: &str) -> bool {
+        match arg {
+            "--address" => self.address = Some(value.to_owned()),
+            "-D" | "--pgdata" => self.pgdata = Some(value.into()),
+            _ => return self.tls.take(arg, value),
+        }
+        true
+    }
+
+    fn takes_value(arg: &str) -> bool {
+        matches!(
+            arg,
+            "--address" | "-D" | "--pgdata" | "--tls-ca" | "--tls-cert" | "--tls-key"
+        )
+    }
+
+    /// The member's status; on failure prints why and returns the exit code to use.
+    fn fetch(&self, command: &str) -> Result<protocol::synod::v1::GetStatusResponse, ExitCode> {
+        let fail = |e: &str, code: u8| {
+            eprintln!("synodctl {command}: {e}");
+            ExitCode::from(code)
+        };
+        // TLS flags win; otherwise a data directory names the files its member uses.
+        let transport = match (&self.pgdata, self.tls.given()) {
+            (Some(pgdata), false) => status::transport_from_config(pgdata),
+            _ => self.tls.transport(),
+        }
+        .map_err(|e| fail(&e, 2))?;
+        let address = match (&self.address, &self.pgdata) {
+            (Some(address), _) => address.clone(),
+            (None, Some(pgdata)) => status::address_from_config(pgdata)
+                .map_err(|e| fail(&format!("{e}; pass --address"), 2))?,
+            (None, None) => return Err(fail("pass --address or -D, or set PGDATA", 2)),
+        };
+        status::fetch(&address, &transport, Duration::from_secs(5)).map_err(|e| fail(&e, 3))
+    }
+}
+
+fn conninfo_command(args: &[String]) -> ExitCode {
+    use cluster::routing::{ConninfoOptions, Target};
+    let usage = |e: &str| {
+        eprintln!("synodctl conninfo: {e}\n\n{USAGE}");
+        ExitCode::from(2)
+    };
+    let mut contact = Contact::new();
+    let mut options = ConninfoOptions::new(Target::Primary);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--load-balance" => options.load_balance = true,
+            "--uri" => options.uri = true,
+            flag => {
+                let Some(value) = args.next() else {
+                    return usage(&format!("{flag} needs a value or is unknown"));
+                };
+                match flag {
+                    "--target" => match value.parse() {
+                        Ok(target) => options.target = target,
+                        Err(e) => return usage(&e.to_string()),
+                    },
+                    "--dbname" => options.dbname = Some(value.clone()),
+                    "--user" => options.user = Some(value.clone()),
+                    "--zone" => options.zone = Some(value.clone()),
+                    "--connect-timeout" => match value.parse::<u32>() {
+                        Ok(0) => options.connect_timeout = None,
+                        Ok(seconds) => options.connect_timeout = Some(seconds),
+                        Err(_) => return usage("--connect-timeout takes seconds"),
+                    },
+                    flag if Contact::takes_value(flag) => {
+                        contact.take(flag, value);
+                    }
+                    other => return usage(&format!("unknown option {other}")),
+                }
+            }
+        }
+    }
+    let response = match contact.fetch("conninfo") {
+        Ok(response) => response,
+        Err(code) => return code,
+    };
+    let members: Vec<cluster::Member> = response
+        .members
+        .into_iter()
+        .filter_map(|m| m.member)
+        .filter_map(|m| cluster::Member::try_from(m).ok())
+        .collect();
+    let primary = response.epoch.map(|e| cluster::NodeId(e.primary_id));
+    match cluster::routing::client_conninfo(&members, primary, &options) {
+        Ok(conninfo) => {
+            println!("{conninfo}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("synodctl conninfo: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn status_command(args: &[String]) -> ExitCode {
+    let mut contact = Contact::new();
+    let mut json = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => json = true,
+            flag if Contact::takes_value(flag) => {
+                let Some(value) = args.next() else {
+                    eprintln!("synodctl status: {arg} needs a value\n\n{USAGE}");
+                    return ExitCode::from(2);
+                };
+                contact.take(flag, value);
+            }
+            other => {
+                eprintln!("synodctl status: unknown option {other}\n\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let response = match contact.fetch("status") {
+        Ok(response) => response,
+        Err(code) => return code,
+    };
+    let view = status::view(&response);
+    if json {
+        match serde_json::to_string_pretty(&view) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("synodctl status: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        print!("{}", status::render_text(&view));
+    }
+    if view.health.healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn witness_command(args: &[String]) -> ExitCode {
+    let usage_error = |message: &str| {
+        eprintln!("synodctl witness: {message}\n\n{USAGE}");
+        ExitCode::from(2)
+    };
+    let (mut node_id, mut node_name, mut listen, mut data_dir) = (None, None, None, None);
+    let mut advertise = None;
+    let mut http = None;
+    let mut seeds = Vec::new();
+    let mut lease = cluster::lease::LeaseConfig::default();
+    let mut tls = TlsFlags::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let Some(value) = args.next() else {
+            return usage_error(&format!("{arg} needs a value"));
+        };
+        let number = || {
+            value
+                .parse::<u64>()
+                .map_err(|_| format!("{arg} {value:?} is not a number"))
+        };
+        match arg.as_str() {
+            "--node-id" => match number() {
+                Ok(id) => node_id = Some(id),
+                Err(e) => return usage_error(&e),
+            },
+            "--node-name" => node_name = Some(value.clone()),
+            "--listen" => match value.parse::<std::net::SocketAddr>() {
+                Ok(addr) => listen = Some(addr),
+                Err(_) => return usage_error(&format!("--listen {value:?} is not ip:port")),
+            },
+            "--data-dir" => data_dir = Some(PathBuf::from(value)),
+            "--advertise" => advertise = Some(value.clone()),
+            "--http" => match value.parse::<std::net::SocketAddr>() {
+                Ok(addr) => http = Some(addr),
+                Err(_) => return usage_error(&format!("--http {value:?} is not ip:port")),
+            },
+            "--seed" => seeds.push(value.clone()),
+            "--lease-time" => match number() {
+                Ok(ms) => lease.lease_ms = ms,
+                Err(e) => return usage_error(&e),
+            },
+            "--failover-timeout" => match number() {
+                Ok(ms) => lease.failover_timeout_ms = ms,
+                Err(e) => return usage_error(&e),
+            },
+            flag if tls.take(flag, value) => {}
+            other => return usage_error(&format!("unknown option {other}")),
+        }
+    }
+    let (Some(node_id), Some(node_name), Some(listen), Some(data_dir)) =
+        (node_id, node_name, listen, data_dir)
+    else {
+        return usage_error("--node-id, --node-name, --listen and --data-dir are required");
+    };
+    let transport = match tls.transport() {
+        Ok(transport) => transport,
+        Err(e) => return usage_error(&e),
+    };
+    let options = witness::Options {
+        node_id,
+        node_name,
+        listen,
+        advertise,
+        http,
+        data_dir,
+        seeds,
+        lease,
+        transport,
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("synodctl witness: cannot create runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let result = runtime.block_on(witness::run(options, shutdown_signal(), |line| {
+        println!("synodctl witness: {line}");
+    }));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("synodctl witness: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Completes on SIGINT or SIGTERM.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut terminate) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        Err(_) => {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}

@@ -1,0 +1,275 @@
+//! SQL run by the pg_synod worker. Every call runs in its own transaction; an error is logged
+//! and reported as `None` instead of ending the worker.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{RefUnwindSafe, UnwindSafe};
+
+use cluster::{Lsn, ManagedConf, Term};
+use pgrx::bgworkers::BackgroundWorker;
+use pgrx::pg_sys::panic::CaughtError;
+use pgrx::prelude::*;
+
+/// Settings pg_synod manages through managed.conf; the last three only with logical slot
+/// failover.
+const MANAGED_SETTINGS: [&str; 6] = [
+    "primary_conninfo",
+    "primary_slot_name",
+    "synchronous_standby_names",
+    "sync_replication_slots",
+    "hot_standby_feedback",
+    "synchronized_standby_slots",
+];
+
+fn caught_message(e: &CaughtError) -> String {
+    match e {
+        CaughtError::PostgresError(r) | CaughtError::ErrorReport(r) => r.message().to_owned(),
+        CaughtError::RustPanic { ereport, .. } => ereport.message().to_owned(),
+    }
+}
+
+/// Runs `f` in a transaction; on error rolls back, logs and returns `None`.
+fn guarded<R>(what: &str, f: impl FnOnce() -> R + UnwindSafe + RefUnwindSafe) -> Option<R> {
+    PgTryBuilder::new(|| Some(BackgroundWorker::transaction(f)))
+        .catch_others(|e| {
+            // SAFETY: we are on the worker's main thread and the failed transaction, if any,
+            // is still open; aborting it is always allowed.
+            unsafe { pg_sys::AbortCurrentTransaction() };
+            warning!("pg_synod: {what} failed: {}", caught_message(&e));
+            None
+        })
+        .execute()
+}
+
+/// Runs a single-row query on the read-only SPI path.
+///
+/// `Spi::get_one` and `Spi::run` take the writable path, which assigns a transaction id: that
+/// fails during recovery, and on a primary it would make every worker cycle commit and wait
+/// for synchronous standbys. Nothing the worker runs needs a transaction id, not even the
+/// server functions with side effects (`pg_promote`, slot management, logical messages).
+pub(crate) fn select_one<T: pgrx::FromDatum + pgrx::IntoDatum>(query: &str) -> Option<T> {
+    Spi::connect(|client| client.select(query, Some(1), &[])?.first().get_one::<T>())
+        .unwrap_or_else(|e| error!("{query}: {e}"))
+}
+
+fn setting(name: &str) -> String {
+    select_one::<String>(&format!("SELECT current_setting('{name}')")).unwrap_or_default()
+}
+
+/// What the controller needs to know that only SQL can tell.
+pub struct SpiObservation {
+    pub managed: ManagedConf,
+    /// Primary only: flush LSN per standby application_name.
+    pub replication: BTreeMap<String, Lsn>,
+    /// Primary only: replay LSN per standby application_name.
+    pub replay: BTreeMap<String, Lsn>,
+    /// Standby only, PostgreSQL 17+: failover logical slots that are not synchronized.
+    pub stale_logical_slots: BTreeSet<String>,
+}
+
+pub fn observe(primary: bool) -> Option<SpiObservation> {
+    guarded("observing the server", move || {
+        let optional = |v: String| (!v.is_empty()).then_some(v);
+        let on = |name: &str| setting(name) == "on";
+        // Older servers do not know the slot synchronization settings; never managed there.
+        let slots = crate::guc::SERVER_SYNCS_SLOTS;
+        let managed = ManagedConf {
+            primary_conninfo: optional(setting("primary_conninfo")),
+            primary_slot_name: optional(setting("primary_slot_name")),
+            synchronous_standby_names: setting("synchronous_standby_names"),
+            sync_replication_slots: slots.then(|| on("sync_replication_slots")),
+            hot_standby_feedback: slots.then(|| on("hot_standby_feedback")),
+            synchronized_standby_slots: slots.then(|| setting("synchronized_standby_slots")),
+            // Cluster settings are compared on disk only.
+            settings: BTreeMap::new(),
+        };
+        let mut replication = BTreeMap::new();
+        let mut replay = BTreeMap::new();
+        if primary {
+            Spi::connect(|client| {
+                let rows = client.select(
+                    "SELECT application_name::text, flush_lsn::text, replay_lsn::text \
+                     FROM pg_stat_replication WHERE flush_lsn IS NOT NULL",
+                    None,
+                    &[],
+                )?;
+                for row in rows {
+                    if let (Some(name), Some(lsn)) = (row.get::<String>(1)?, row.get::<String>(2)?)
+                        && let Ok(lsn) = lsn.parse()
+                    {
+                        if let Some(Ok(replayed)) = row.get::<String>(3)?.map(|l| l.parse()) {
+                            replay.insert(name.clone(), replayed);
+                        }
+                        replication.insert(name, lsn);
+                    }
+                }
+                Ok::<_, pgrx::spi::Error>(())
+            })
+            .unwrap_or_else(|e| warning!("pg_synod: reading pg_stat_replication: {e}"));
+        }
+        let mut stale_logical_slots = BTreeSet::new();
+        if !primary && slots {
+            Spi::connect(|client| {
+                let rows = client.select(
+                    "SELECT slot_name::text FROM pg_replication_slots \
+                     WHERE slot_type = 'logical' AND failover AND NOT synced",
+                    None,
+                    &[],
+                )?;
+                for row in rows {
+                    if let Some(name) = row.get::<String>(1)? {
+                        stale_logical_slots.insert(name);
+                    }
+                }
+                Ok::<_, pgrx::spi::Error>(())
+            })
+            .unwrap_or_else(|e| warning!("pg_synod: reading pg_replication_slots: {e}"));
+        }
+        SpiObservation {
+            managed,
+            replication,
+            replay,
+            stale_logical_slots,
+        }
+    })
+}
+
+/// Explains why managed.conf does not take effect: other files that set the managed settings,
+/// or managed.conf not being included at all.
+pub fn managed_conf_problem() -> Option<String> {
+    guarded("checking pg_file_settings", || {
+        let included = select_one::<i64>(
+            "SELECT count(*) FROM pg_file_settings WHERE sourcefile LIKE '%/pg_synod/managed.conf'",
+        )
+        .unwrap_or(0);
+        if included == 0 {
+            return Some(
+                "postgresql.conf must contain include_if_exists = 'pg_synod/managed.conf'".into(),
+            );
+        }
+        let names = MANAGED_SETTINGS.map(|n| format!("'{n}'")).join(", ");
+        let overrides = Spi::connect(|client| {
+            let rows = client.select(
+                &format!(
+                    "SELECT format('%s in %s', name, sourcefile) FROM pg_file_settings \
+                     WHERE name IN ({names}) AND applied \
+                     AND sourcefile NOT LIKE '%/pg_synod/managed.conf'"
+                ),
+                None,
+                &[],
+            )?;
+            let mut found = Vec::new();
+            for row in rows {
+                found.extend(row.get::<String>(1)?);
+            }
+            Ok::<_, pgrx::spi::Error>(found)
+        })
+        .unwrap_or_default();
+        (!overrides.is_empty()).then(|| {
+            format!(
+                "these settings override pg_synod/managed.conf: {}",
+                overrides.join("; ")
+            )
+        })
+    })
+    .flatten()
+}
+
+/// `pg_promote(wait => true)`; returns whether the promotion completed.
+pub fn promote() -> bool {
+    guarded("promoting", || {
+        select_one::<bool>("SELECT pg_promote(true, 60)")
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
+/// Writes a non-transactional logical message marking the start of `term` in the WAL.
+pub fn emit_term_marker(term: Term) -> bool {
+    guarded("writing the term marker", move || {
+        select_one::<String>(&format!(
+            "SELECT pg_logical_emit_message(false, 'pg_synod', 'term={term}')::text"
+        ))
+    })
+    .is_some()
+}
+
+/// Makes the `synod_` physical slots exactly `wanted`: creates missing ones and drops the
+/// others unless a standby is using them.
+pub fn reconcile_slots(wanted: &BTreeSet<String>) {
+    let wanted = wanted.clone();
+    guarded("reconciling replication slots", move || {
+        let mut existing = Spi::connect(|client| {
+            let rows = client.select(
+                "SELECT slot_name::text, active, coalesce(wal_status = 'lost', false) \
+                 FROM pg_replication_slots \
+                 WHERE slot_type = 'physical' AND slot_name LIKE 'synod\\_%'",
+                None,
+                &[],
+            )?;
+            let mut slots = BTreeMap::new();
+            for row in rows {
+                if let (Some(name), Some(active), Some(lost)) = (
+                    row.get::<String>(1)?,
+                    row.get::<bool>(2)?,
+                    row.get::<bool>(3)?,
+                ) {
+                    slots.insert(name, (active, lost));
+                }
+            }
+            Ok::<_, pgrx::spi::Error>(slots)
+        })
+        .unwrap_or_default();
+        // A slot that lost its WAL (max_slot_wal_keep_size) can never serve its standby again:
+        // replace it, and the standby, once copied afresh, streams from the new one.
+        let lost: Vec<String> = existing
+            .iter()
+            .filter(|(name, (active, lost))| *lost && !*active && wanted.contains(*name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in lost {
+            log!("pg_synod: replication slot {name} lost its WAL; creating it again");
+            select_one::<String>(&format!("SELECT pg_drop_replication_slot('{name}')::text"));
+            existing.remove(&name);
+        }
+        // Slot names come from validated member names: [a-z0-9_] only.
+        for name in wanted.iter().filter(|n| !existing.contains_key(*n)) {
+            log!("pg_synod: creating replication slot {name}");
+            select_one::<String>(&format!(
+                "SELECT slot_name::text FROM pg_create_physical_replication_slot('{name}', true)"
+            ));
+        }
+        for (name, _) in existing
+            .iter()
+            .filter(|(n, (active, _))| !wanted.contains(*n) && !*active)
+        {
+            log!("pg_synod: dropping replication slot {name}");
+            select_one::<String>(&format!("SELECT pg_drop_replication_slot('{name}')::text"));
+        }
+    });
+}
+
+/// Drops logical slots; an active one fails, is logged and is tried again next cycle.
+pub fn drop_logical_slots(slots: &BTreeSet<String>) {
+    for name in slots {
+        let name = name.clone();
+        guarded("dropping a logical replication slot", move || {
+            log!(
+                "pg_synod: dropping logical replication slot {name}, left from when this node was the primary"
+            );
+            let literal = format!("'{}'", name.replace('\'', "''"));
+            select_one::<String>(&format!("SELECT pg_drop_replication_slot({literal})::text"));
+        });
+    }
+}
+
+/// Terminates every client session; returns how many were signalled.
+pub fn terminate_clients() -> i64 {
+    guarded("terminating client sessions", || {
+        select_one::<i64>(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+             WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()",
+        )
+    })
+    .flatten()
+    .unwrap_or(0)
+}

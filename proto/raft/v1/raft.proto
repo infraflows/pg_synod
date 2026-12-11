@@ -1,0 +1,69 @@
+syntax = "proto3";
+
+package raft.v1;
+
+// raft.v1 - openraft node-to-node communication.
+//
+// openraft's RPC types change between versions and already implement serde. Instead of
+// mirroring them field by field, each openraft request/response is postcard-encoded into
+// payload; protocol_version keeps both ends on the same encoding.
+service RaftService {
+  rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
+  rpc Vote(VoteRequest) returns (VoteResponse);
+  rpc PreVote(PreVoteRequest) returns (PreVoteResponse);
+  // The whole snapshot in one call: pg_synod snapshots hold only cluster metadata.
+  rpc FullSnapshot(FullSnapshotRequest) returns (FullSnapshotResponse);
+  rpc TransferLeader(TransferLeaderRequest) returns (TransferLeaderResponse);
+}
+
+// Carried by every request so the receiver can reject an incompatible sender, or a request
+// meant for another node that used to live at the same address.
+message RaftHeader {
+  uint32 protocol_version = 1;
+  uint64 target_node_id = 2;
+}
+
+message AppendEntriesRequest {
+  RaftHeader header = 1;
+  bytes payload = 2;
+}
+
+message AppendEntriesResponse {
+  bytes payload = 1;
+}
+
+message VoteRequest {
+  RaftHeader header = 1;
+  bytes payload = 2;
+}
+
+message VoteResponse {
+  bytes payload = 1;
+}
+
+message PreVoteRequest {
+  RaftHeader header = 1;
+  bytes payload = 2;
+}
+
+message PreVoteResponse {
+  bytes payload = 1;
+}
+
+message FullSnapshotRequest {
+  RaftHeader header = 1;
+  bytes payload = 2;
+}
+
+message FullSnapshotResponse {
+  bytes payload = 1;
+}
+
+message TransferLeaderRequest {
+  RaftHeader header = 1;
+  bytes payload = 2;
+}
+
+message TransferLeaderResponse {
+  bytes payload = 1;
+}

@@ -1,0 +1,182 @@
+syntax = "proto3";
+
+package synod.v1;
+
+import "synod/v1/types.proto";
+
+// synod.v1 administration API.
+//
+// Any node accepts these requests; both the synod.* SQL functions and synodctl call it.
+// Writes are forwarded to the Raft leader and return once committed as Raft commands.
+service AdminService {
+  // Initializes a new cluster with the receiving node as its only member and primary.
+  // Only accepted by a node that has never been initialized or joined a cluster.
+  rpc Bootstrap(BootstrapRequest) returns (BootstrapResponse);
+  // Cluster status: members, current primary, sync config, ongoing primary transition.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  // Adds a member. New data members should join as learners and become voters once caught up.
+  rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
+  // Removes a member. Only non-voters outside every active sync config can be removed.
+  rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
+  rpc SetRole(SetRoleRequest) returns (SetRoleResponse);
+  rpc SetAdminState(SetAdminStateRequest) returns (SetAdminStateResponse);
+  rpc SetWeight(SetWeightRequest) returns (SetWeightResponse);
+  // Planned switchover. Returns once started; callers observe completion via GetStatus.
+  rpc Switchover(SwitchoverRequest) returns (SwitchoverResponse);
+  rpc SetSyncMode(SetSyncModeRequest) returns (SetSyncModeResponse);
+  // Sets or removes a cluster-wide PostgreSQL setting, which every data member writes into
+  // its managed.conf if its server accepts the value.
+  rpc SetSetting(SetSettingRequest) returns (SetSettingResponse);
+  rpc SetZone(SetZoneRequest) returns (SetZoneResponse);
+  // Zones in order of preference for the primary, and automatic failback to a better zone.
+  rpc SetZonePriority(SetZonePriorityRequest) returns (SetZonePriorityResponse);
+}
+
+message BootstrapRequest {
+  string cluster_id = 1;
+  // The receiving node itself; must be a voter.
+  Member member = 2;
+  // Current timeline of the node's PostgreSQL, which must be a primary.
+  uint32 timeline = 3;
+}
+
+message BootstrapResponse {}
+
+message GetStatusRequest {}
+
+message GetStatusResponse {
+  string cluster_id = 1;
+  repeated MemberStatus members = 2;
+  // Current primary epoch.
+  Epoch epoch = 3;
+  SyncStatus sync = 4;
+  // Unset when no primary transition is in progress.
+  TransitionStatus transition = 5;
+  // Raft leader at the time this request was answered.
+  uint64 raft_leader_id = 6;
+  // Cluster-wide PostgreSQL settings.
+  map<string, string> settings = 7;
+  ZonePriority zone_priority = 8;
+}
+
+message ZonePriority {
+  // Most preferred first.
+  repeated string zones = 1;
+  // How long a member in a better zone must stay caught up and healthy before the primary
+  // is switched back to it; 0 turns failback off.
+  uint64 failback_after_ms = 2;
+}
+
+message MemberStatus {
+  Member member = 1;
+  // Status from the latest heartbeat; unset when the node is unreachable.
+  NodeStatus status = 2;
+  // Milliseconds since the latest heartbeat.
+  uint64 last_seen_ms = 3;
+}
+
+message Epoch {
+  uint64 primary_id = 1;
+  uint64 term = 2;
+  uint32 timeline = 3;
+}
+
+message SyncConfig {
+  uint64 version = 1;
+  repeated uint64 standby_ids = 2;
+  uint32 k = 3;
+  // Rendered synchronous_standby_names.
+  string rendered = 4;
+}
+
+message SyncStatus {
+  SyncConfig current = 1;
+  // Older configs the primary has not yet confirmed as passed, oldest first.
+  repeated SyncConfig unconfirmed = 2;
+  SyncMode mode = 3;
+  // Whether the primary runs without synchronous standbys (relaxed mode only).
+  bool degraded = 4;
+}
+
+message TransitionStatus {
+  uint64 term = 1;
+  // The primary being replaced.
+  uint64 from_id = 2;
+  // Switchover target; 0 for a failover.
+  uint64 switchover_target_id = 3;
+  TransitionPhase phase = 4;
+  // WAL positions reported after freezing, keyed by node id.
+  map<uint64, WalPosition> reports = 5;
+  // Winner during PROMOTING; 0 in other phases.
+  uint64 winner_id = 6;
+}
+
+message AddMemberRequest {
+  Member member = 1;
+}
+
+message AddMemberResponse {}
+
+message RemoveMemberRequest {
+  uint64 id = 1;
+}
+
+message RemoveMemberResponse {}
+
+message SetRoleRequest {
+  uint64 id = 1;
+  Role role = 2;
+}
+
+message SetRoleResponse {}
+
+message SetAdminStateRequest {
+  uint64 id = 1;
+  AdminState admin = 2;
+}
+
+message SetAdminStateResponse {}
+
+message SetWeightRequest {
+  uint64 id = 1;
+  uint32 weight = 2;
+}
+
+message SetWeightResponse {}
+
+message SwitchoverRequest {
+  uint64 target_id = 1;
+}
+
+message SwitchoverResponse {
+  // Term used by this switchover.
+  uint64 term = 1;
+}
+
+message SetSyncModeRequest {
+  SyncMode mode = 1;
+}
+
+message SetSyncModeResponse {}
+
+message SetSettingRequest {
+  string name = 1;
+  // Unset removes the setting.
+  optional string value = 2;
+}
+
+message SetSettingResponse {}
+
+message SetZoneRequest {
+  uint64 id = 1;
+  // Letters, digits, '_', '-' and '.'; empty for no zone.
+  string zone = 2;
+}
+
+message SetZoneResponse {}
+
+message SetZonePriorityRequest {
+  ZonePriority priority = 1;
+}
+
+message SetZonePriorityResponse {}

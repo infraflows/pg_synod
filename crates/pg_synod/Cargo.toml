@@ -1,0 +1,39 @@
+[package]
+name = "pg_synod"
+description = "pg_synod PostgreSQL extension: Raft-backed single-primary high availability"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["pg18"]
+pg15 = ["pgrx/pg15", "pgrx-tests/pg15"]
+pg16 = ["pgrx/pg16", "pgrx-tests/pg16"]
+pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
+pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
+pg_test = []
+
+[dependencies]
+cluster.workspace = true
+consensus.workspace = true
+libc.workspace = true
+pgrx.workspace = true
+protocol.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+
+[dev-dependencies]
+pgrx-tests.workspace = true
+
+# Not `workspace = true`: this crate needs FFI, which the workspace denies.
+[lints.rust]
+# pgrx macros such as pg_shmem_init! test features for every PostgreSQL version pgrx knows,
+# including ones this crate does not support.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("pg13", "pg14", "pg19"))'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

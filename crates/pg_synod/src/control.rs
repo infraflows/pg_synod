@@ -1,0 +1,295 @@
+//! The controller loop: each worker cycle builds a [`LocalObservation`], asks
+//! [`cluster::Controller`] for actions and carries them out.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use cluster::{Action, ClusterState, Controller, LocalObservation, Term, WalReceiver};
+use consensus::SynodNode;
+use pgrx::bgworkers::BackgroundWorker;
+use pgrx::prelude::*;
+use protocol::synod::v1 as pb;
+
+use crate::observe::Observation;
+use crate::{fence, files, flow, guc, spi};
+
+/// How long a proposal may take before the cycle moves on; the controller proposes again on a
+/// later cycle if the state has not changed.
+const PROPOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long managed.conf may be written yet not in effect before the worker explains why.
+const CONF_EFFECT_GRACE: Duration = Duration::from_secs(5);
+
+pub struct ControlLoop {
+    controller: Controller,
+    data_dir: PathBuf,
+    /// The last term whose WAL marker was written.
+    marked_term: Option<Term>,
+    /// Set once a shutdown was requested; nothing else is done afterwards.
+    stopping: bool,
+    /// Since when managed.conf has been on disk but not in effect.
+    conf_not_in_effect_since: Option<Instant>,
+    conf_problem_reported: bool,
+    /// The last problem logged, to avoid repeating it every cycle.
+    last_problem: Option<String>,
+    flow: cluster::flow::FlowControl,
+    /// When the wal_receiver was last seen streaming, or this node not in recovery.
+    streamed_at: Instant,
+    /// Whether this server accepts each cluster setting value checked so far.
+    setting_checks: BTreeMap<(String, String), bool>,
+}
+
+impl ControlLoop {
+    pub fn new(id: u64) -> Self {
+        ControlLoop {
+            controller: Controller::new(cluster::NodeId(id)),
+            data_dir: files::data_dir(),
+            marked_term: None,
+            stopping: false,
+            conf_not_in_effect_since: None,
+            conf_problem_reported: false,
+            last_problem: None,
+            flow: cluster::flow::FlowControl::default(),
+            streamed_at: Instant::now(),
+            setting_checks: BTreeMap::new(),
+        }
+    }
+
+    /// Cluster settings this server rejects. Each value is checked once, and a rejection is
+    /// logged with the server's reason; managed.conf leaves those settings out.
+    fn rejected_settings(&mut self, state: &ClusterState) -> BTreeSet<String> {
+        self.setting_checks
+            .retain(|(name, value), _| state.settings.get(name) == Some(value));
+        let mut rejected = BTreeSet::new();
+        for (name, value) in &state.settings {
+            let key = (name.clone(), value.clone());
+            let accepted = *self.setting_checks.entry(key).or_insert_with(|| {
+                let accepted = BackgroundWorker::transaction(|| {
+                    guc::server_accepts(name, value, pgrx::pg_sys::LOG)
+                });
+                if !accepted {
+                    warning!(
+                        "pg_synod: this server rejects the cluster setting {name} = {value:?}; leaving it out of managed.conf"
+                    );
+                }
+                accepted
+            });
+            if !accepted {
+                rejected.insert(name.clone());
+            }
+        }
+        rejected
+    }
+
+    /// While this node is the settled primary: the replay lag flow control works from.
+    fn quorum_replay_lag(
+        &self,
+        state: &cluster::ClusterState,
+        obs: &Observation,
+        replay: &std::collections::BTreeMap<String, cluster::Lsn>,
+    ) -> Option<u64> {
+        let primary = state
+            .epoch
+            .as_ref()
+            .is_some_and(|e| e.primary == self.controller.me());
+        if obs.in_recovery || !primary || state.transition.is_some() {
+            return None;
+        }
+        let sync = &state.sync.as_ref()?.current;
+        let replays = sync
+            .standbys
+            .iter()
+            .filter_map(|id| state.members.get(id))
+            .filter_map(|m| replay.get(&m.name).copied());
+        cluster::flow::quorum_replay_lag(sync.k, obs.position.lsn, replays)
+    }
+
+    pub fn run_cycle(
+        &mut self,
+        runtime: &tokio::runtime::Runtime,
+        node: &SynodNode,
+        obs: &Observation,
+    ) {
+        if self.stopping {
+            flow::publish(std::time::Duration::ZERO);
+            return;
+        }
+        let Some(sql) = spi::observe(!obs.in_recovery) else {
+            return;
+        };
+        node.set_local_status(Some(pb::NodeStatus {
+            in_recovery: obs.in_recovery,
+            position: Some(obs.position.into()),
+            replay_lsn: obs.replay_lsn.0,
+            wal_receiver_streaming: obs.wal_receiver_streaming,
+        }));
+
+        let state = node.cluster_state().borrow().as_ref().clone();
+        self.note_membership(&state);
+        if obs.wal_receiver_streaming || !obs.in_recovery {
+            self.streamed_at = Instant::now();
+        }
+        let local = LocalObservation {
+            in_recovery: obs.in_recovery,
+            position: obs.position,
+            replay_lsn: obs.replay_lsn,
+            wal_receiver: if obs.wal_receiver_streaming {
+                WalReceiver::Streaming
+            } else {
+                WalReceiver::Stopped
+            },
+            managed: sql.managed,
+            managed_on_disk: crate::managed_conf::read(&self.data_dir),
+            lease_valid: node.lease_valid(),
+            diverged: false,
+            timeline_history: files::timeline_history(&self.data_dir, obs.position.timeline),
+            replication: sql.replication,
+            stale_logical_slots: sql.stale_logical_slots,
+            not_streaming_for: self.streamed_at.elapsed(),
+            rejected_settings: self.rejected_settings(&state),
+        };
+
+        self.controller.set_failover_slots(guc::failover_slots());
+        self.controller.set_reclone_after(guc::reclone_after());
+        let actions = self.controller.plan(&state, &local);
+        let lag = self.quorum_replay_lag(&state, obs, &sql.replay);
+        flow::publish(self.flow.update(&guc::flow_config(), lag));
+        let writes_conf = actions
+            .iter()
+            .any(|a| matches!(a, Action::WriteManagedConf(_)));
+        for action in actions {
+            self.execute(runtime, node, action);
+            if self.stopping {
+                return;
+            }
+        }
+        if !writes_conf {
+            self.conf_not_in_effect_since = None;
+        }
+    }
+
+    fn note_membership(&mut self, state: &ClusterState) {
+        let me = cluster::NodeId(self.controller.me().0);
+        if state.cluster_id.is_some() && state.members.contains_key(&me) {
+            if let Err(e) = files::mark_member(&self.data_dir) {
+                self.problem(format!("cannot record cluster membership: {e}"));
+            }
+        }
+    }
+
+    fn execute(&mut self, runtime: &tokio::runtime::Runtime, node: &SynodNode, action: Action) {
+        match action {
+            Action::WriteManagedConf(conf) => {
+                match crate::managed_conf::write(&self.data_dir, &conf) {
+                    Ok(true) => {
+                        log!(
+                            "pg_synod: managed.conf now sets primary_conninfo = {:?}, synchronous_standby_names = {:?}",
+                            conf.primary_conninfo.as_deref().unwrap_or(""),
+                            conf.synchronous_standby_names
+                        );
+                        reload_configuration();
+                        self.conf_not_in_effect_since = Some(Instant::now());
+                        self.conf_problem_reported = false;
+                    }
+                    Ok(false) => self.check_conf_in_effect(),
+                    Err(e) => self.problem(format!("cannot write managed.conf: {e}")),
+                }
+            }
+            Action::Promote => {
+                log!("pg_synod: promoting this node to primary");
+                if !spi::promote() {
+                    self.problem("promotion did not complete".into());
+                }
+            }
+            Action::EmitTermMarker(term) => {
+                if self.marked_term != Some(term) && spi::emit_term_marker(term) {
+                    self.marked_term = Some(term);
+                }
+            }
+            Action::ReconcileSlots(slots) => spi::reconcile_slots(&slots),
+            Action::DropLogicalSlots(slots) => spi::drop_logical_slots(&slots),
+            Action::Fence => {
+                if !fence::is_fenced() {
+                    fence::set_fenced();
+                    let terminated = spi::terminate_clients();
+                    log!("pg_synod: fenced this node, terminated {terminated} client sessions");
+                }
+            }
+            Action::ShutdownForDemotion => {
+                log!("pg_synod: shutting down so this node restarts as a standby");
+                self.stop_server();
+            }
+            Action::RequestRewind { source_conninfo } => {
+                fence::set_fenced();
+                match files::request_rewind(&self.data_dir, &source_conninfo) {
+                    Ok(()) => {
+                        log!(
+                            "pg_synod: this node's WAL diverged from the primary; shutting down for synodctl preflight to rewind it"
+                        );
+                        self.stop_server();
+                    }
+                    Err(e) => self.problem(format!("cannot write the rewind marker: {e}")),
+                }
+            }
+            Action::RequestReclone { source_conninfo } => {
+                fence::set_fenced();
+                match files::request_reclone(&self.data_dir, &source_conninfo) {
+                    Ok(()) => {
+                        log!(
+                            "pg_synod: this standby has not streamed from the primary for {:?}; shutting down for synodctl preflight to copy the data directory afresh",
+                            self.streamed_at.elapsed()
+                        );
+                        self.stop_server();
+                    }
+                    Err(e) => self.problem(format!("cannot write the reclone marker: {e}")),
+                }
+            }
+            Action::Propose(command) => {
+                // The timer must be created inside the runtime.
+                let proposal = node.propose(command.clone());
+                let result = runtime
+                    .block_on(async { tokio::time::timeout(PROPOSE_TIMEOUT, proposal).await });
+                match result {
+                    Ok(Ok(())) => debug1!("pg_synod: proposed {command:?}"),
+                    Ok(Err(consensus::Error::Rejected(reason))) => {
+                        debug1!("pg_synod: {command:?} was rejected: {reason}")
+                    }
+                    Ok(Err(e)) => self.problem(format!("proposing {command:?}: {e}")),
+                    Err(_) => self.problem(format!("proposing {command:?} timed out")),
+                }
+            }
+        }
+    }
+
+    /// Explains, once, why managed.conf has been on disk for a while without taking effect.
+    fn check_conf_in_effect(&mut self) {
+        let since = *self
+            .conf_not_in_effect_since
+            .get_or_insert_with(Instant::now);
+        if self.conf_problem_reported || since.elapsed() < CONF_EFFECT_GRACE {
+            return;
+        }
+        self.conf_problem_reported = true;
+        let why = spi::managed_conf_problem().unwrap_or_else(|| "the reason is unknown".into());
+        warning!("pg_synod: managed.conf is not taking effect: {why}");
+    }
+
+    fn stop_server(&mut self) {
+        self.stopping = true;
+        // SAFETY: signals the postmaster, whose pid never changes while this worker runs.
+        unsafe { libc::kill(pg_sys::PostmasterPid, libc::SIGINT) };
+    }
+
+    fn problem(&mut self, message: String) {
+        if self.last_problem.as_deref() != Some(message.as_str()) {
+            warning!("pg_synod: {message}");
+            self.last_problem = Some(message);
+        }
+    }
+}
+
+/// The same as `pg_reload_conf()`.
+fn reload_configuration() {
+    // SAFETY: signals the postmaster, whose pid never changes while this worker runs.
+    unsafe { libc::kill(pg_sys::PostmasterPid, libc::SIGHUP) };
+}

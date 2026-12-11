@@ -1,0 +1,448 @@
+//! `synod.*` settings.
+
+use std::ffi::CString;
+
+use pgrx::{GucContext, GucFlags, GucRegistry, GucSetting, PostgresGucEnum};
+
+/// What a read on a standby waits for before it takes its snapshot.
+#[derive(PostgresGucEnum, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadConsistency {
+    /// Nothing: the standby serves whatever it has replayed.
+    #[name = c"eventual"]
+    Eventual,
+    /// Every transaction the primary acknowledged before the statement started.
+    #[name = c"before"]
+    Before,
+}
+
+/// Whether logical slots created with failover = true survive a failover (PostgreSQL 17+).
+pub static FAILOVER_SLOTS: GucSetting<bool> = GucSetting::<bool>::new(false);
+
+/// Replay lag of the sync quorum, in kB, above which writers are slowed down; 0 is off.
+pub static FLOW_CONTROL_LAG_KB: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// Delay per committing write transaction at twice synod.flow_control_lag, in milliseconds.
+pub static FLOW_CONTROL_MAX_DELAY_MS: GucSetting<i32> = GucSetting::<i32>::new(100);
+
+/// Whether a standby that cannot stream for synod.reclone_after copies its data afresh.
+pub static AUTO_RECLONE: GucSetting<bool> = GucSetting::<bool>::new(true);
+
+/// How long a standby may fail to stream before it is copied afresh, in milliseconds.
+pub static RECLONE_AFTER_MS: GucSetting<i32> = GucSetting::<i32>::new(300_000);
+
+/// Read consistency of statements on a standby.
+pub static READ_CONSISTENCY: GucSetting<ReadConsistency> =
+    GucSetting::<ReadConsistency>::new(ReadConsistency::Eventual);
+
+/// How long a read may wait for its consistency before it fails, in milliseconds.
+pub static READ_WAIT_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(10_000);
+
+/// Database the pg_synod worker connects to for its SQL.
+pub static DATABASE: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(Some(c"postgres"));
+
+/// Raft node id of this member; 0 leaves group communication off.
+pub static NODE_ID: GucSetting<i32> = GucSetting::<i32>::new(0);
+
+/// Member name of this node; also its application_name and replication slot suffix.
+pub static NODE_NAME: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Cluster identifier shared by every member.
+pub static GROUP_NAME: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Address the group communication (Raft/gRPC) server listens on, e.g. `10.0.0.1:7432`.
+pub static LOCAL_ADDRESS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// conninfo other members use to replicate from this node, without application_name.
+pub static REPLICATION_CONNINFO: GucSetting<Option<CString>> =
+    GucSetting::<Option<CString>>::new(None);
+
+/// Comma-separated group communication addresses used to find the cluster.
+pub static SEEDS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Zone (data center, availability zone) of this node, recorded when it joins.
+pub static ZONE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Address of the HTTP health endpoints, e.g. `0.0.0.0:8008`; empty serves none.
+pub static HTTP_ADDRESS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// PEM files for mutual TLS between members; all three or none (plaintext).
+pub static TLS_CA_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+pub static TLS_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+pub static TLS_KEY_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Interval between two worker cycles, in milliseconds.
+pub static TICK_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(500);
+
+/// Primary lease duration, in milliseconds.
+pub static LEASE_TIME_MS: GucSetting<i32> = GucSetting::<i32>::new(3_000);
+
+/// How long the primary may be silent before a failover starts, in milliseconds.
+pub static FAILOVER_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(5_000);
+
+/// Election weight of this node; higher is preferred.
+pub static MEMBER_WEIGHT: GucSetting<i32> = GucSetting::<i32>::new(50);
+
+/// Defines every `synod.*` setting. Called once from `_PG_init`.
+pub fn register() {
+    GucRegistry::define_string_guc(
+        c"synod.database",
+        c"Database the pg_synod worker connects to.",
+        c"The worker only reads settings and statistics and calls server functions there.",
+        &DATABASE,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"synod.node_id",
+        c"Raft node id of this member; 0 leaves group communication off.",
+        c"Must be unique in the cluster and never reused, even after the member is removed.",
+        &NODE_ID,
+        0,
+        i32::MAX,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.replication_conninfo",
+        c"conninfo other members use to replicate from this node.",
+        c"Without application_name, e.g. host=10.0.0.1 port=5432 user=replicator.",
+        &REPLICATION_CONNINFO,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.node_name",
+        c"Member name of this node.",
+        c"Also used as application_name and replication slot suffix; must match [a-z][a-z0-9_]{0,49}.",
+        &NODE_NAME,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.group_name",
+        c"Cluster identifier shared by every member.",
+        c"",
+        &GROUP_NAME,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.local_address",
+        c"Address of the group communication server on this node.",
+        c"host:port the Raft/gRPC server listens on and other members connect to.",
+        &LOCAL_ADDRESS,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    for (name, short, setting) in [
+        (
+            c"synod.tls_ca_file",
+            c"CA certificate that signs every member's certificate (PEM).",
+            &TLS_CA_FILE,
+        ),
+        (
+            c"synod.tls_cert_file",
+            c"This node's certificate (PEM), signed by synod.tls_ca_file.",
+            &TLS_CERT_FILE,
+        ),
+        (
+            c"synod.tls_key_file",
+            c"Private key of synod.tls_cert_file (PEM).",
+            &TLS_KEY_FILE,
+        ),
+    ] {
+        GucRegistry::define_string_guc(
+            name,
+            short,
+            c"Set all three to require mutual TLS between members; leave all unset for plaintext. Relative paths are taken from the data directory.",
+            setting,
+            GucContext::Postmaster,
+            GucFlags::default(),
+        );
+    }
+    GucRegistry::define_string_guc(
+        c"synod.zone",
+        c"Zone (data center, availability zone) of this node, recorded when it joins.",
+        c"Letters, digits, '_', '-' and '.'. Change it later with synod.set_zone(). See synod.set_zone_priority().",
+        &ZONE,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.http_address",
+        c"Address of the HTTP health endpoints for load balancers, e.g. 0.0.0.0:8008.",
+        c"Serves /primary, /replica, /read-only, /sync, /async, /health and /status, named as Patroni's. Empty serves none. Plain HTTP, without authentication.",
+        &HTTP_ADDRESS,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.seeds",
+        c"Comma-separated group communication addresses used to find the cluster.",
+        c"",
+        &SEEDS,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"synod.failover_slots",
+        c"Keeps logical slots created with failover = true across failovers (PostgreSQL 17+).",
+        c"Standbys that can be elected synchronize those slots (sync_replication_slots, hot_standby_feedback, dbname from synod.database), and the primary holds logical walsenders back until those standbys have the WAL (synchronized_standby_slots). Needs wal_level = logical.",
+        &FAILOVER_SLOTS,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"synod.flow_control_lag",
+        c"Replay lag of the sync quorum above which writers on the primary are slowed down.",
+        c"The lag is the k-th smallest replay lag among connected sync standbys. 0 turns flow control off.",
+        &FLOW_CONTROL_LAG_KB,
+        0,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::UNIT_KB,
+    );
+    GucRegistry::define_int_guc(
+        c"synod.flow_control_max_delay",
+        c"Delay each committing write transaction gets at twice synod.flow_control_lag.",
+        c"Below that, the delay is proportional to how far the lag exceeds synod.flow_control_lag.",
+        &FLOW_CONTROL_MAX_DELAY_MS,
+        1,
+        10_000,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_bool_guc(
+        c"synod.auto_reclone",
+        c"Copies a standby's data directory afresh when it cannot stream from the primary.",
+        c"After synod.reclone_after without streaming while the cluster has a settled primary (typically the WAL it needs is gone), the standby shuts down and synodctl preflight copies the data from the primary, keeping this node's configuration and identity. synodctl preflight also falls back to this when pg_rewind fails.",
+        &AUTO_RECLONE,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"synod.reclone_after",
+        c"How long a standby may fail to stream before synod.auto_reclone copies it afresh.",
+        c"",
+        &RECLONE_AFTER_MS,
+        10_000,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_enum_guc(
+        c"synod.read_consistency",
+        c"What a read on a standby waits for before it takes its snapshot.",
+        c"before: every transaction the primary acknowledged before the statement started, in READ COMMITTED. Under REPEATABLE READ, call synod.wait_for_primary() before the transaction instead.",
+        &READ_CONSISTENCY,
+        GucContext::Userset,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"synod.read_wait_timeout",
+        c"How long a read may wait for its consistency before it fails.",
+        c"Applies to synod.read_consistency, synod.wait_for_primary() and synod.wait_for_lsn().",
+        &READ_WAIT_TIMEOUT_MS,
+        1,
+        i32::MAX,
+        GucContext::Userset,
+        GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_int_guc(
+        c"synod.tick_interval",
+        c"Interval between two pg_synod worker cycles.",
+        c"",
+        &TICK_INTERVAL_MS,
+        50,
+        10_000,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_int_guc(
+        c"synod.lease_time",
+        c"Primary lease duration.",
+        c"The primary fences itself when its lease expires.",
+        &LEASE_TIME_MS,
+        500,
+        60_000,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_int_guc(
+        c"synod.failover_timeout",
+        c"How long the primary may be silent before a failover starts.",
+        c"Must be at least synod.lease_time plus the clock drift margin.",
+        &FAILOVER_TIMEOUT_MS,
+        1_000,
+        600_000,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
+    );
+    GucRegistry::define_int_guc(
+        c"synod.member_weight",
+        c"Election weight of this node; higher is preferred.",
+        c"Only compared between candidates holding the same WAL position.",
+        &MEMBER_WEIGHT,
+        0,
+        255,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+}
+
+/// Current value of `synod.node_name`, or an empty string when unset.
+pub fn node_name() -> String {
+    string(&NODE_NAME)
+}
+
+fn string(setting: &GucSetting<Option<CString>>) -> String {
+    setting
+        .get()
+        .map(|s| s.to_string_lossy().trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// `synod.node_id`, or `None` when group communication is off.
+pub fn node_id() -> Option<u64> {
+    u64::try_from(NODE_ID.get()).ok().filter(|&id| id > 0)
+}
+
+pub fn database() -> String {
+    match string(&DATABASE) {
+        name if name.is_empty() => "postgres".into(),
+        name => name,
+    }
+}
+
+pub fn group_name() -> String {
+    string(&GROUP_NAME)
+}
+
+/// `synod.http_address`, or `None` when it is empty or not host:port (with a warning).
+pub fn http_address() -> Option<std::net::SocketAddr> {
+    let text = string(&HTTP_ADDRESS);
+    if text.is_empty() {
+        return None;
+    }
+    text.parse()
+        .inspect_err(|e| {
+            pgrx::warning!(
+                "pg_synod: synod.http_address {text:?} is not host:port ({e}); not serving HTTP"
+            );
+        })
+        .ok()
+}
+
+pub fn local_address() -> String {
+    string(&LOCAL_ADDRESS)
+}
+
+pub fn replication_conninfo() -> String {
+    string(&REPLICATION_CONNINFO)
+}
+
+/// Plaintext or mutual TLS, from the synod.tls_* settings; relative paths are taken from the
+/// data directory.
+pub fn transport() -> Result<consensus::Transport, String> {
+    let path = |setting: &GucSetting<Option<CString>>| {
+        let value = string(setting);
+        (!value.is_empty()).then(|| crate::files::data_dir().join(value))
+    };
+    let (ca, cert, key) = (
+        path(&TLS_CA_FILE),
+        path(&TLS_CERT_FILE),
+        path(&TLS_KEY_FILE),
+    );
+    consensus::Transport::from_files(ca.as_deref(), cert.as_deref(), key.as_deref())
+        .map_err(|e| format!("synod.tls_*: {e}"))
+}
+
+pub fn flow_config() -> cluster::flow::FlowConfig {
+    let kb = u64::try_from(FLOW_CONTROL_LAG_KB.get()).unwrap_or(0);
+    let ms = u64::try_from(FLOW_CONTROL_MAX_DELAY_MS.get()).unwrap_or(100);
+    cluster::flow::FlowConfig {
+        max_lag: kb * 1024,
+        max_delay: std::time::Duration::from_millis(ms),
+    }
+}
+
+pub fn reclone_after() -> Option<std::time::Duration> {
+    let ms = u64::try_from(RECLONE_AFTER_MS.get()).unwrap_or(300_000);
+    AUTO_RECLONE
+        .get()
+        .then(|| std::time::Duration::from_millis(ms))
+}
+
+/// Whether this server accepts `value` for setting `name` in a configuration file, judged as
+/// at server start, so a setting that needs a restart is not mistaken for a bad one. Reports
+/// why not at `elevel`: ERROR raises it, LOG writes it to the server log, DEBUG5 stays quiet.
+pub fn server_accepts(name: &str, value: &str, elevel: u32) -> bool {
+    let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) else {
+        return false;
+    };
+    let elevel = std::ffi::c_int::try_from(elevel).unwrap_or(std::ffi::c_int::MAX);
+    // SAFETY: both strings outlive the call; with changeVal false nothing is changed, only
+    // parsed and checked, as the postmaster does when it reads its configuration.
+    unsafe {
+        pgrx::pg_sys::set_config_option(
+            name.as_ptr(),
+            value.as_ptr(),
+            pgrx::pg_sys::GucContext::PGC_POSTMASTER,
+            pgrx::pg_sys::GucSource::PGC_S_FILE,
+            pgrx::pg_sys::GucAction::GUC_ACTION_SET,
+            false,
+            elevel,
+            false,
+        ) != 0
+    }
+}
+
+/// Whether this server can synchronize logical slots to standbys.
+pub const SERVER_SYNCS_SLOTS: bool = pgrx::pg_sys::PG_VERSION_NUM >= 170_000;
+
+/// The database slot synchronization connects to, when logical slot failover is on and the
+/// server supports it.
+pub fn failover_slots() -> Option<String> {
+    (SERVER_SYNCS_SLOTS && FAILOVER_SLOTS.get()).then(database)
+}
+
+/// `synod.seeds` split on commas, without empty entries.
+pub fn seeds() -> Vec<String> {
+    string(&SEEDS)
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// This node as a cluster member, built from the settings.
+pub fn self_member(role: cluster::Role) -> Result<cluster::Member, String> {
+    let id = node_id().ok_or("synod.node_id is not set")?;
+    let name = node_name();
+    cluster::member::validate_name(&name).map_err(|e| e.to_string())?;
+    let raft_addr = local_address();
+    if raft_addr.is_empty() {
+        return Err("synod.local_address is not set".into());
+    }
+    let weight = u8::try_from(MEMBER_WEIGHT.get()).map_err(|e| e.to_string())?;
+    let zone = string(&ZONE);
+    cluster::member::validate_zone(&zone)
+        .map_err(|_| format!("synod.zone {zone:?} is not a zone name"))?;
+    let mut member = cluster::Member::new(id, name, raft_addr, replication_conninfo())
+        .with_role(role)
+        .with_weight(weight);
+    member.zone = zone;
+    Ok(member)
+}
+
+/// Lease and failover timing from the current settings.
+pub fn lease_config() -> cluster::lease::LeaseConfig {
+    let ms = |v: i32| u64::try_from(v).unwrap_or(0);
+    cluster::lease::LeaseConfig {
+        lease_ms: ms(LEASE_TIME_MS.get()),
+        failover_timeout_ms: ms(FAILOVER_TIMEOUT_MS.get()),
+        ..cluster::lease::LeaseConfig::default()
+    }
+}

@@ -1,0 +1,32 @@
+# pg_synod
+
+PostgreSQL 内置高可用集群扩展，用 Rust 实现。目标与 MySQL Group Replication 的单主模式相当，用于取代 Patroni + etcd。
+
+- 控制面：内嵌 Raft，管理成员、主库任期与同步配置
+- 数据面：PG 原生物理流复制，加上自动维护的 quorum 同步提交
+- 故障转移：冻结 → 收集 → 选主 → 提升，保证 RPO = 0；可选宽松模式，无备库时降级为异步
+- 接入：Patroni 同名的 HTTP 健康端点供 HAProxy 使用，`/metrics` 提供 Prometheus 指标；`synodctl conninfo` 生成多主机 libpq 连接串
+- 运维：集群级 GUC 下发（各节点用 PG 自己校验后写入）；多机房 zone 优先级与自动回切
+- 自动重新入组：分叉时 pg_rewind，WAL 已回收或 rewind 失败时安全地重新 clone
+- 成员间双向 TLS；备库读一致性（BEFORE、读己之写）；PG17+ 逻辑复制槽故障转移；按同步备库回放延迟流控
+
+设计见 [docs/design.md](docs/design.md)。
+
+## 开发
+
+依赖：Rust 1.96（见 `rust-toolchain.toml`）、buf、`cargo-pgrx 0.19.5`（`cargo install --locked cargo-pgrx --version 0.19.5`，再 `cargo pgrx init --pg18 download`）。
+
+```bash
+make check   # buf lint + clippy + 全部测试（含 pg_synod 的 pg_test）
+make pgtest  # 只跑 pg_synod 的 pg_test，默认 PG18，可用 PG=pg15 指定版本
+make proto   # 修改 proto/ 后重新生成 crates/protocol
+```
+
+| 目录 | 说明 |
+|---|---|
+| `proto/` | protobuf 定义，用 buf 生成代码 |
+| `crates/cluster` | 纯逻辑核心，不依赖 PG，附确定性仿真测试 |
+| `crates/consensus` | Raft 节点：openraft + redb + tonic，复制集群状态 |
+| `crates/protocol` | 生成的 prost/tonic 代码，以及与 cluster 类型的转换 |
+| `crates/pg_synod` | pgrx 扩展：设置、共享内存、后台进程（运行 Raft 节点）、SQL API |
+| `bin/synodctl` | 命令行工具：`preflight`（pg_rewind、重新 clone）、`clone`（创建新成员）、`status`（集群状态与健康检查）、`conninfo`（多主机连接串）、`witness`（仲裁节点） |

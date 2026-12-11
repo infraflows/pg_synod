@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package synod.v1;
+
+// Shared synod.v1 types. Each one mirrors the type of the same name in crates/cluster.
+
+// Member role (cluster::Role).
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  // Holds data, votes in Raft, joins the sync standby list, and can be elected primary.
+  ROLE_VOTER = 1;
+  // Asynchronous read replica that holds data: no vote, not in the sync list.
+  ROLE_LEARNER = 2;
+  // Vote-only Raft member that runs no PostgreSQL.
+  ROLE_WITNESS = 3;
+}
+
+// Operator-controlled state (cluster::AdminState).
+enum AdminState {
+  ADMIN_STATE_UNSPECIFIED = 0;
+  ADMIN_STATE_ONLINE = 1;
+  // Keeps replicating and reporting, but is never elected primary.
+  ADMIN_STATE_MAINTENANCE = 2;
+}
+
+// What happens when the primary has no synchronous standby left (cluster::SyncMode).
+enum SyncMode {
+  SYNC_MODE_UNSPECIFIED = 0;
+  // Commits wait for a synchronous standby however long it takes (RPO = 0).
+  SYNC_MODE_STRICT = 1;
+  // After every sync standby has been unavailable for the failover timeout, commit
+  // asynchronously until one is back; no automatic failover while degraded.
+  SYNC_MODE_RELAXED = 2;
+}
+
+// Phase of a primary transition (cluster::Phase).
+enum TransitionPhase {
+  TRANSITION_PHASE_UNSPECIFIED = 0;
+  // Switchover only: the old primary terminates sessions and shuts down.
+  TRANSITION_PHASE_DRAINING = 1;
+  // Data members stop their wal_receiver and report their WAL position.
+  TRANSITION_PHASE_COLLECTING = 2;
+  // A winner has been elected and is being promoted.
+  TRANSITION_PHASE_PROMOTING = 3;
+}
+
+// End of the WAL persisted on a node (cluster::WalPosition).
+// timeline is the timeline of the last flushed record (received_tli on a standby).
+message WalPosition {
+  uint32 timeline = 1;
+  uint64 lsn = 2;
+}
+
+// Cluster member (cluster::Member).
+message Member {
+  uint64 id = 1;
+  // Member name, [a-z][a-z0-9_]{0,49}; also used as application_name and replication slot suffix.
+  string name = 2;
+  // Group communication address (Raft/gRPC).
+  string raft_addr = 3;
+  // conninfo other nodes use to replicate from this node, without application_name.
+  string pg_conninfo = 4;
+  Role role = 5;
+  // Election weight, 0..=255; higher is preferred.
+  uint32 weight = 6;
+  string zone = 7;
+  AdminState admin = 8;
+}
+
+// Runtime status reported by each node with its heartbeat. Used for observability and
+// failure detection only; it never enters the Raft state machine.
+message NodeStatus {
+  bool in_recovery = 1;
+  WalPosition position = 2;
+  uint64 replay_lsn = 3;
+  bool wal_receiver_streaming = 4;
+}

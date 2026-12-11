@@ -1,0 +1,1193 @@
+//! Cluster state machine.
+//!
+//! Every [`Command`] in the Raft log is applied with [`ClusterState::apply`] on every node in
+//! the same order.
+//! apply must be deterministic: no clock reads, no IO. A failed command leaves the state
+//! unchanged.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::election::{Decision, decide};
+use crate::member::{AdminState, InvalidName, Member, Role, validate_name, validate_zone};
+use crate::sync::{SyncConfig, SyncState};
+use crate::types::{Lsn, NodeId, Term, TimelineId, WalPosition};
+
+/// The current primary epoch (the most recently completed promotion).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Epoch {
+    pub primary: NodeId,
+    pub term: Term,
+    pub timeline: TimelineId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransitionKind {
+    Failover,
+    Switchover { target: NodeId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Phase {
+    /// Switchover only: the old primary terminates sessions and shuts down while standbys receive
+    /// its last WAL.
+    Draining,
+    /// Data members stop their wal_receiver and report their WAL position.
+    Collecting,
+    /// A winner has been elected and is being promoted.
+    Promoting {
+        winner: NodeId,
+        expected: WalPosition,
+    },
+}
+
+/// A primary transition (failover or planned switchover).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transition {
+    pub term: Term,
+    pub kind: TransitionKind,
+    /// The primary being replaced.
+    pub from: NodeId,
+    pub phase: Phase,
+    /// WAL positions reported after freezing.
+    pub reports: BTreeMap<NodeId, WalPosition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    /// Initializes the cluster from a running primary.
+    Bootstrap {
+        cluster_id: String,
+        member: Member,
+        timeline: TimelineId,
+    },
+    AddMember(Member),
+    /// Only non-voters outside every active sync config can be removed: demote to learner first,
+    /// wait for the primary to confirm, then remove.
+    RemoveMember {
+        id: NodeId,
+    },
+    SetRole {
+        id: NodeId,
+        role: Role,
+    },
+    SetAdmin {
+        id: NodeId,
+        admin: AdminState,
+    },
+    SetWeight {
+        id: NodeId,
+        weight: u8,
+    },
+    BeginFailover {
+        term: Term,
+    },
+    BeginSwitchover {
+        term: Term,
+        target: NodeId,
+    },
+    ReportFrozen {
+        term: Term,
+        node: NodeId,
+        position: WalPosition,
+    },
+    Elect {
+        term: Term,
+        winner: NodeId,
+        expected: WalPosition,
+    },
+    Promoted {
+        term: Term,
+        node: NodeId,
+        timeline: TimelineId,
+        /// Every timeline switch leading to `timeline`, from its history file, oldest first.
+        /// It may include switches the cluster never recorded, made by a winner that promoted
+        /// and failed before reporting it.
+        history: Vec<TimelineSwitch>,
+    },
+    /// The primary confirms the current sync config is in effect and k of its standbys have
+    /// flushed past the WAL position at which it took effect.
+    ConfirmSync {
+        version: u64,
+    },
+    SetSyncMode {
+        mode: SyncMode,
+    },
+    /// Relaxed mode only: run without synchronous standbys (or again with them). Proposed by
+    /// the leader when none of the primary's sync standbys is available, and when one is back.
+    SetSyncDegraded {
+        degraded: bool,
+    },
+    /// Sets a cluster-wide PostgreSQL setting, or removes it with `None`.
+    SetSetting {
+        name: String,
+        value: Option<String>,
+    },
+    SetZone {
+        id: NodeId,
+        zone: String,
+    },
+    SetZonePriority(ZonePriority),
+}
+
+/// What happens when the primary has no synchronous standby left.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncMode {
+    /// Commits wait for a synchronous standby, however long it takes: no committed data is
+    /// ever lost (RPO = 0).
+    #[default]
+    Strict,
+    /// After every sync standby has been unavailable for the failover timeout, the primary
+    /// commits asynchronously until one is back. While degraded there is no automatic
+    /// failover, since no standby is known to hold every commit.
+    Relaxed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApplyError {
+    #[error("cluster is not bootstrapped")]
+    NotBootstrapped,
+    #[error("cluster is already bootstrapped")]
+    AlreadyBootstrapped,
+    #[error("bootstrap member must be a voter")]
+    BootstrapNotVoter,
+    #[error(transparent)]
+    InvalidName(#[from] InvalidName),
+    #[error("member {0} already exists")]
+    DuplicateId(NodeId),
+    #[error("member name {0:?} is already taken")]
+    DuplicateName(String),
+    #[error("unknown member {0}")]
+    UnknownMember(NodeId),
+    #[error("member {0} is the primary")]
+    IsPrimary(NodeId),
+    #[error("member {0} is a voter; demote it to learner first")]
+    StillVoter(NodeId),
+    #[error("member {0} is still in an unconfirmed sync config")]
+    InSyncConfig(NodeId),
+    #[error("cannot change role between witness and data-bearing roles")]
+    InvalidRoleChange,
+    #[error("member {0} does not hold data")]
+    NotDataMember(NodeId),
+    #[error("member {0} cannot be elected")]
+    NotElectable(NodeId),
+    #[error("a primary transition is in progress")]
+    TransitionInProgress,
+    #[error("no primary transition is in progress")]
+    NoTransition,
+    #[error("stale term: expected {expected}, got {got}")]
+    StaleTerm { expected: Term, got: Term },
+    #[error("command does not fit the current transition phase")]
+    WrongPhase,
+    #[error("timeline history does not end with the switch to {expected}")]
+    BadTimelineHistory { expected: TimelineId },
+    #[error("promoted timeline {got} does not advance past {current}")]
+    TimelineNotAdvanced {
+        current: TimelineId,
+        got: TimelineId,
+    },
+    #[error("proposed election does not match the decision: {0}")]
+    ElectionMismatch(String),
+    #[error("stale sync config version: current {current}, got {got}")]
+    StaleSyncVersion { current: u64, got: u64 },
+    #[error("replication can only be degraded in relaxed sync mode")]
+    SyncModeStrict,
+    #[error("{0}")]
+    InvalidSetting(String),
+    #[error("invalid zone {0:?}")]
+    InvalidZone(String),
+    #[error("zone {0:?} is listed twice")]
+    DuplicateZone(String),
+}
+
+/// One timeline switch made by a promotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineSwitch {
+    pub from: TimelineId,
+    pub to: TimelineId,
+    /// The parent timeline's WAL ends here on the new timeline.
+    pub at: Lsn,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterState {
+    pub cluster_id: Option<String>,
+    pub members: BTreeMap<NodeId, Member>,
+    pub epoch: Option<Epoch>,
+    pub sync: Option<SyncState>,
+    pub transition: Option<Transition>,
+    /// Every promotion's timeline switch, oldest first.
+    pub timeline_history: Vec<TimelineSwitch>,
+    pub sync_mode: SyncMode,
+    /// Whether the primary currently runs without synchronous standbys (relaxed mode only).
+    pub sync_degraded: bool,
+    /// Cluster-wide PostgreSQL settings every data member writes into managed.conf.
+    pub settings: BTreeMap<String, String>,
+    /// Where the primary should run; see [`ZonePriority`].
+    pub zone_priority: ZonePriority,
+}
+
+/// Zones in order of preference for the primary. Elections prefer a better zone among the
+/// members that hold the most WAL, and never trade WAL for a zone. With `failback_after_ms`
+/// set, the Raft leader also switches the primary back to a better zone once a member there
+/// has caught up and stayed healthy that long.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZonePriority {
+    pub zones: Vec<String>,
+    pub failback_after_ms: Option<u64>,
+}
+
+impl ZonePriority {
+    /// Rank of `zone`: its position in the list, after every listed zone if unlisted. Equal
+    /// for every zone when there is no list.
+    pub fn rank(&self, zone: &str) -> usize {
+        self.zones
+            .iter()
+            .position(|z| z == zone)
+            .unwrap_or(self.zones.len())
+    }
+}
+
+impl ClusterState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn member_by_name(&self, name: &str) -> Option<&Member> {
+        self.members.values().find(|m| m.name == name)
+    }
+
+    /// Highest term used so far; the next transition uses it plus one.
+    pub fn latest_term(&self) -> Term {
+        match (&self.transition, &self.epoch) {
+            (Some(t), _) => t.term,
+            (None, Some(e)) => e.term,
+            (None, None) => Term(0),
+        }
+    }
+
+    /// Whether a node can be elected primary: online, holds data, and at least one of:
+    /// - it is a voter;
+    /// - it is still in an active sync config (just demoted to learner, may hold commits);
+    /// - it is the current primary itself (its WAL is a superset of every commit).
+    pub fn is_electable(&self, id: NodeId) -> bool {
+        let Some(m) = self.members.get(&id) else {
+            return false;
+        };
+        let in_sync = self.sync.as_ref().is_some_and(|s| s.involves(id));
+        let is_primary = self.primary() == Some(id);
+        m.admin == AdminState::Online
+            && m.role.has_data()
+            && (m.role == Role::Voter || in_sync || is_primary)
+    }
+
+    /// Whether WAL ending at `position` has diverged from the current primary's history, so the
+    /// node must be rewound before it can follow.
+    ///
+    /// Walking back from the current timeline gives the end of every ancestor timeline. WAL on
+    /// an ancestor up to that end is shared; WAL beyond it, or on a timeline outside the chain
+    /// (an abandoned branch, or a timeline newer than the current one), is not.
+    pub fn is_diverged(&self, position: WalPosition) -> bool {
+        let Some(epoch) = &self.epoch else {
+            return false;
+        };
+        let mut timeline = epoch.timeline;
+        if position.timeline == timeline {
+            return false;
+        }
+        for switch in self.timeline_history.iter().rev() {
+            if switch.to != timeline {
+                continue;
+            }
+            if switch.from == position.timeline {
+                return position.lsn > switch.at;
+            }
+            timeline = switch.from;
+        }
+        true
+    }
+
+    /// Applies one command. On failure the state is left unchanged.
+    pub fn apply(&mut self, cmd: Command) -> Result<(), ApplyError> {
+        let mut next = self.clone();
+        next.apply_in_place(cmd)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn apply_in_place(&mut self, cmd: Command) -> Result<(), ApplyError> {
+        match cmd {
+            Command::Bootstrap {
+                cluster_id,
+                member,
+                timeline,
+            } => {
+                if self.cluster_id.is_some() {
+                    return Err(ApplyError::AlreadyBootstrapped);
+                }
+                validate_name(&member.name)?;
+                if member.role != Role::Voter {
+                    return Err(ApplyError::BootstrapNotVoter);
+                }
+                let id = member.id;
+                self.members.insert(id, member);
+                self.epoch = Some(Epoch {
+                    primary: id,
+                    term: Term(1),
+                    timeline,
+                });
+                self.sync = Some(SyncState::new(SyncConfig::for_primary(
+                    1,
+                    id,
+                    &self.members,
+                )));
+                self.cluster_id = Some(cluster_id);
+            }
+            Command::AddMember(member) => {
+                self.require_stable()?;
+                validate_name(&member.name)?;
+                if self.members.contains_key(&member.id) {
+                    return Err(ApplyError::DuplicateId(member.id));
+                }
+                if self.member_by_name(&member.name).is_some() {
+                    return Err(ApplyError::DuplicateName(member.name));
+                }
+                self.members.insert(member.id, member);
+                self.refresh_sync();
+            }
+            Command::RemoveMember { id } => {
+                self.require_stable()?;
+                let m = self.member(id)?;
+                if self.primary() == Some(id) {
+                    return Err(ApplyError::IsPrimary(id));
+                }
+                if m.role == Role::Voter {
+                    return Err(ApplyError::StillVoter(id));
+                }
+                if self.sync.as_ref().is_some_and(|s| s.involves(id)) {
+                    return Err(ApplyError::InSyncConfig(id));
+                }
+                self.members.remove(&id);
+            }
+            Command::SetRole { id, role } => {
+                self.require_stable()?;
+                let current = self.member(id)?.role;
+                if self.primary() == Some(id) {
+                    return Err(ApplyError::IsPrimary(id));
+                }
+                if current.has_data() != role.has_data() {
+                    return Err(ApplyError::InvalidRoleChange);
+                }
+                self.member_mut(id)?.role = role;
+                self.refresh_sync();
+            }
+            Command::SetAdmin { id, admin } => self.member_mut(id)?.admin = admin,
+            Command::SetWeight { id, weight } => self.member_mut(id)?.weight = weight,
+            Command::BeginFailover { term } => {
+                let mut from = self.primary().ok_or(ApplyError::NotBootstrapped)?;
+                if let Some(t) = &self.transition {
+                    // If the winner dies before promoting, or the old primary never demotes during a
+                    // switchover, a new term may take over.
+                    let promoting = matches!(t.phase, Phase::Promoting { .. });
+                    let stuck_draining = matches!(t.kind, TransitionKind::Switchover { .. })
+                        && t.phase == Phase::Draining;
+                    if !promoting && !stuck_draining {
+                        return Err(ApplyError::TransitionInProgress);
+                    }
+                    // A winner may have promoted, served and committed without its promotion
+                    // being recorded. It, not the recorded primary, is the one being replaced:
+                    // only its own report is a superset of every commit.
+                    if let Phase::Promoting { winner, .. } = t.phase {
+                        from = winner;
+                    }
+                }
+                self.check_next_term(term)?;
+                self.transition = Some(Transition {
+                    term,
+                    kind: TransitionKind::Failover,
+                    from,
+                    phase: Phase::Collecting,
+                    reports: BTreeMap::new(),
+                });
+            }
+            Command::BeginSwitchover { term, target } => {
+                self.require_stable()?;
+                self.check_next_term(term)?;
+                let from = self.primary().ok_or(ApplyError::NotBootstrapped)?;
+                let t = self.member(target)?;
+                if target == from {
+                    return Err(ApplyError::IsPrimary(target));
+                }
+                if t.role != Role::Voter || t.admin != AdminState::Online {
+                    return Err(ApplyError::NotElectable(target));
+                }
+                self.transition = Some(Transition {
+                    term,
+                    kind: TransitionKind::Switchover { target },
+                    from,
+                    phase: Phase::Draining,
+                    reports: BTreeMap::new(),
+                });
+            }
+            Command::ReportFrozen {
+                term,
+                node,
+                position,
+            } => {
+                if !self.member(node)?.role.has_data() {
+                    return Err(ApplyError::NotDataMember(node));
+                }
+                // A position may be on a timeline newer than the recorded one: a winner that
+                // promoted, was followed and failed before reporting its promotion.
+                let t = self.transition_mut(term)?;
+                match t.phase {
+                    Phase::Draining if node == t.from => t.phase = Phase::Collecting,
+                    Phase::Collecting => {}
+                    _ => return Err(ApplyError::WrongPhase),
+                }
+                t.reports.insert(node, position);
+            }
+            Command::Elect {
+                term,
+                winner,
+                expected,
+            } => {
+                if self.transition_mut(term)?.phase != Phase::Collecting {
+                    return Err(ApplyError::WrongPhase);
+                }
+                // Recompute and reject results proposed by a stale leader or a faulty implementation.
+                match decide(self) {
+                    Decision::Elect {
+                        winner: w,
+                        expected: e,
+                    } if w == winner && e == expected => {}
+                    other => return Err(ApplyError::ElectionMismatch(format!("{other:?}"))),
+                }
+                // The winner must install the new sync config before promoting. The old config stays
+                // unconfirmed: if the winner dies before others catch up with it, the next election still
+                // needs coverage under the old config.
+                // A new primary starts with synchronous standbys; the leader degrades again if
+                // they stay unavailable.
+                self.sync_degraded = false;
+                let sync = self.sync.as_mut().ok_or(ApplyError::NotBootstrapped)?;
+                let version = sync.current.version + 1;
+                sync.transition_to(SyncConfig::for_primary(version, winner, &self.members));
+                self.transition_mut(term)?.phase = Phase::Promoting { winner, expected };
+            }
+            Command::Promoted {
+                term,
+                node,
+                timeline,
+                history,
+            } => {
+                let current = self
+                    .epoch
+                    .as_ref()
+                    .ok_or(ApplyError::NotBootstrapped)?
+                    .timeline;
+                let t = self.transition_mut(term)?;
+                let Phase::Promoting { winner, expected } = t.phase else {
+                    return Err(ApplyError::WrongPhase);
+                };
+                if winner != node {
+                    return Err(ApplyError::WrongPhase);
+                }
+                if timeline <= current {
+                    return Err(ApplyError::TimelineNotAdvanced {
+                        current,
+                        got: timeline,
+                    });
+                }
+                // The chain must leave the timeline the winner was elected on and end at the new
+                // one. Timelines in between are the winner's own: it promoted, restarted (as a
+                // standby, by safe boot) before the promotion was recorded, and promoted again.
+                let ends_here = history.last().is_some_and(|s| s.to == timeline);
+                let leaves_elected = history.iter().any(|s| s.from == expected.timeline);
+                if !ends_here || !leaves_elected {
+                    return Err(ApplyError::BadTimelineHistory { expected: timeline });
+                }
+                self.epoch = Some(Epoch {
+                    primary: node,
+                    term,
+                    timeline,
+                });
+                self.transition = None;
+                // The winner's history file is the authoritative chain of the new timeline.
+                self.timeline_history = history;
+            }
+            Command::ConfirmSync { version } => {
+                let sync = self.sync.as_mut().ok_or(ApplyError::NotBootstrapped)?;
+                if !sync.confirm(version) {
+                    let current = sync.current.version;
+                    return Err(ApplyError::StaleSyncVersion {
+                        current,
+                        got: version,
+                    });
+                }
+            }
+            Command::SetSetting { name, value } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                match value {
+                    Some(value) => {
+                        crate::settings::validate_setting(&name, &value)
+                            .map_err(ApplyError::InvalidSetting)?;
+                        self.settings.insert(name, value);
+                    }
+                    None => {
+                        self.settings.remove(&name);
+                    }
+                }
+            }
+            Command::SetZone { id, zone } => {
+                validate_zone(&zone).map_err(|_| ApplyError::InvalidZone(zone.clone()))?;
+                self.member_mut(id)?.zone = zone;
+            }
+            Command::SetZonePriority(priority) => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                for (i, zone) in priority.zones.iter().enumerate() {
+                    validate_zone(zone).map_err(|_| ApplyError::InvalidZone(zone.clone()))?;
+                    if zone.is_empty() {
+                        return Err(ApplyError::InvalidZone(zone.clone()));
+                    }
+                    if priority.zones[..i].contains(zone) {
+                        return Err(ApplyError::DuplicateZone(zone.clone()));
+                    }
+                }
+                self.zone_priority = priority;
+            }
+            Command::SetSyncMode { mode } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                self.sync_mode = mode;
+                if mode == SyncMode::Strict && self.sync_degraded {
+                    self.sync_degraded = false;
+                    self.refresh_sync();
+                }
+            }
+            Command::SetSyncDegraded { degraded } => {
+                self.require_stable()?;
+                if degraded && self.sync_mode != SyncMode::Relaxed {
+                    return Err(ApplyError::SyncModeStrict);
+                }
+                if self.sync_degraded != degraded {
+                    self.sync_degraded = degraded;
+                    self.refresh_sync();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn primary(&self) -> Option<NodeId> {
+        self.epoch.as_ref().map(|e| e.primary)
+    }
+
+    fn member(&self, id: NodeId) -> Result<&Member, ApplyError> {
+        self.members.get(&id).ok_or(ApplyError::UnknownMember(id))
+    }
+
+    fn member_mut(&mut self, id: NodeId) -> Result<&mut Member, ApplyError> {
+        self.members
+            .get_mut(&id)
+            .ok_or(ApplyError::UnknownMember(id))
+    }
+
+    /// Bootstrapped and no primary transition in progress.
+    fn require_stable(&self) -> Result<(), ApplyError> {
+        if self.cluster_id.is_none() {
+            return Err(ApplyError::NotBootstrapped);
+        }
+        if self.transition.is_some() {
+            return Err(ApplyError::TransitionInProgress);
+        }
+        Ok(())
+    }
+
+    fn check_next_term(&self, term: Term) -> Result<(), ApplyError> {
+        let expected = self.latest_term().next();
+        if term == expected {
+            Ok(())
+        } else {
+            Err(ApplyError::StaleTerm {
+                expected,
+                got: term,
+            })
+        }
+    }
+
+    fn transition_mut(&mut self, term: Term) -> Result<&mut Transition, ApplyError> {
+        let t = self.transition.as_mut().ok_or(ApplyError::NoTransition)?;
+        if t.term != term {
+            return Err(ApplyError::StaleTerm {
+                expected: t.term,
+                got: term,
+            });
+        }
+        Ok(t)
+    }
+
+    /// Recomputes the sync config after a member or role change.
+    fn refresh_sync(&mut self) {
+        let Some(primary) = self.primary() else {
+            return;
+        };
+        let degraded = self.sync_degraded;
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        let version = sync.current.version + 1;
+        let next = if degraded {
+            SyncConfig {
+                version,
+                standbys: Default::default(),
+                k: 0,
+            }
+        } else {
+            SyncConfig::for_primary(version, primary, &self.members)
+        };
+        // Degrading is an ordinary config change: the old config stays unconfirmed until the
+        // primary runs the new one, so commits made under it are still covered.
+        sync.transition_to(next);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn member(id: u64) -> Member {
+        Member::new(
+            id,
+            format!("pg{id}"),
+            format!("10.0.0.{id}:7432"),
+            format!("host=10.0.0.{id} port=5432 user=replicator"),
+        )
+    }
+
+    /// A bootstrapped cluster with every sync config confirmed and pg1 as primary.
+    pub(crate) fn cluster(n: u64) -> ClusterState {
+        let mut s = ClusterState::new();
+        s.apply(Command::Bootstrap {
+            cluster_id: "test".into(),
+            member: member(1),
+            timeline: TimelineId(1),
+        })
+        .unwrap();
+        for id in 2..=n {
+            s.apply(Command::AddMember(member(id))).unwrap();
+        }
+        let version = s.sync.as_ref().unwrap().current.version;
+        s.apply(Command::ConfirmSync { version }).unwrap();
+        s
+    }
+
+    pub(crate) fn switch(from: u32, to: u32, at: u64) -> TimelineSwitch {
+        TimelineSwitch {
+            from: TimelineId(from),
+            to: TimelineId(to),
+            at: Lsn(at),
+        }
+    }
+
+    pub(crate) fn pos(lsn: u64) -> WalPosition {
+        WalPosition {
+            timeline: TimelineId(1),
+            lsn: Lsn(lsn),
+        }
+    }
+
+    #[test]
+    fn adding_voters_grows_the_sync_quorum() {
+        let s = cluster(5);
+        let sync = s.sync.as_ref().unwrap();
+        assert_eq!(sync.current.standbys.len(), 4);
+        assert_eq!(sync.current.k, 2);
+        assert!(sync.unconfirmed.is_empty());
+    }
+
+    #[test]
+    fn failed_command_leaves_state_untouched() {
+        let mut s = cluster(3);
+        let before = s.clone();
+        let dup_name = Member {
+            id: NodeId(9),
+            ..member(2)
+        };
+        assert_eq!(
+            s.apply(Command::AddMember(dup_name)),
+            Err(ApplyError::DuplicateName("pg2".into()))
+        );
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn removal_requires_demotion_and_confirmation() {
+        let mut s = cluster(3);
+        let id = NodeId(3);
+        assert_eq!(
+            s.apply(Command::RemoveMember { id: NodeId(1) }),
+            Err(ApplyError::IsPrimary(NodeId(1)))
+        );
+        assert_eq!(
+            s.apply(Command::RemoveMember { id }),
+            Err(ApplyError::StillVoter(id))
+        );
+
+        s.apply(Command::SetRole {
+            id,
+            role: Role::Learner,
+        })
+        .unwrap();
+        assert_eq!(
+            s.apply(Command::RemoveMember { id }),
+            Err(ApplyError::InSyncConfig(id))
+        );
+
+        let version = s.sync.as_ref().unwrap().current.version;
+        s.apply(Command::ConfirmSync { version }).unwrap();
+        s.apply(Command::RemoveMember { id }).unwrap();
+        assert!(!s.members.contains_key(&id));
+    }
+
+    #[test]
+    fn witness_cannot_become_a_data_member() {
+        let mut s = cluster(3);
+        s.apply(Command::AddMember(member(4).with_role(Role::Witness)))
+            .unwrap();
+        let err = s.apply(Command::SetRole {
+            id: NodeId(4),
+            role: Role::Voter,
+        });
+        assert_eq!(err, Err(ApplyError::InvalidRoleChange));
+    }
+
+    #[test]
+    fn full_failover_cycle() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        assert_eq!(
+            s.apply(Command::AddMember(member(4))),
+            Err(ApplyError::TransitionInProgress)
+        );
+
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(2),
+            position: pos(100),
+        })
+        .unwrap();
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(3),
+            position: pos(90),
+        })
+        .unwrap();
+        let wrong = s.apply(Command::Elect {
+            term: Term(2),
+            winner: NodeId(3),
+            expected: pos(90),
+        });
+        assert!(matches!(wrong, Err(ApplyError::ElectionMismatch(_))));
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner: NodeId(2),
+            expected: pos(100),
+        })
+        .unwrap();
+
+        let sync = s.sync.as_ref().unwrap();
+        assert_eq!(sync.current.standbys, [NodeId(1), NodeId(3)].into());
+        assert_eq!(
+            sync.unconfirmed.len(),
+            1,
+            "old config stays until the new primary confirms"
+        );
+
+        let stale = s.apply(Command::Promoted {
+            term: Term(2),
+            node: NodeId(2),
+            timeline: TimelineId(1),
+            history: vec![switch(1, 1, 100)],
+        });
+        assert!(matches!(stale, Err(ApplyError::TimelineNotAdvanced { .. })));
+        s.apply(Command::Promoted {
+            term: Term(2),
+            node: NodeId(2),
+            timeline: TimelineId(2),
+            history: vec![switch(1, 2, 100)],
+        })
+        .unwrap();
+        assert_eq!(
+            s.epoch,
+            Some(Epoch {
+                primary: NodeId(2),
+                term: Term(2),
+                timeline: TimelineId(2)
+            })
+        );
+        assert!(s.transition.is_none());
+    }
+
+    #[test]
+    fn divergence_follows_the_timeline_chain() {
+        let mut s = cluster(3);
+        let at = |tl: u32, lsn: u64| WalPosition {
+            timeline: TimelineId(tl),
+            lsn: Lsn(lsn),
+        };
+        assert!(
+            !s.is_diverged(at(1, 999)),
+            "anything on the current timeline is shared"
+        );
+
+        // Term 2: pg2 promotes, timeline 1 -> 2 at 100.
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        for node in [2, 3] {
+            let position = at(1, 100);
+            s.apply(Command::ReportFrozen {
+                term: Term(2),
+                node: NodeId(node),
+                position,
+            })
+            .unwrap();
+        }
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner: NodeId(2),
+            expected: at(1, 100),
+        })
+        .unwrap();
+        s.apply(Command::Promoted {
+            term: Term(2),
+            node: NodeId(2),
+            timeline: TimelineId(2),
+            history: vec![switch(1, 2, 100)],
+        })
+        .unwrap();
+
+        assert!(
+            !s.is_diverged(at(1, 100)),
+            "up to the switch point is shared"
+        );
+        assert!(s.is_diverged(at(1, 101)), "the old primary's tail is not");
+        assert!(!s.is_diverged(at(2, 500)));
+        assert!(
+            s.is_diverged(at(3, 1)),
+            "a timeline newer than the primary's"
+        );
+    }
+
+    #[test]
+    fn cluster_settings_are_checked_and_can_be_removed() {
+        let mut s = cluster(3);
+        let set = |name: &str, value: Option<&str>| Command::SetSetting {
+            name: name.into(),
+            value: value.map(Into::into),
+        };
+        s.apply(set("work_mem", Some("64MB"))).unwrap();
+        s.apply(set("work_mem", Some("128MB"))).unwrap();
+        assert_eq!(
+            s.settings.get("work_mem").map(String::as_str),
+            Some("128MB")
+        );
+        assert!(matches!(
+            s.apply(set("primary_conninfo", Some("host=x"))),
+            Err(ApplyError::InvalidSetting(_))
+        ));
+        s.apply(set("work_mem", None)).unwrap();
+        assert!(s.settings.is_empty());
+        assert_eq!(
+            ClusterState::new().apply(set("work_mem", Some("1MB"))),
+            Err(ApplyError::NotBootstrapped)
+        );
+    }
+
+    #[test]
+    fn zones_and_their_priority() {
+        let mut s = cluster(3);
+        s.apply(Command::SetZone {
+            id: NodeId(2),
+            zone: "dc-2".into(),
+        })
+        .unwrap();
+        assert_eq!(s.members[&NodeId(2)].zone, "dc-2");
+        assert!(
+            s.apply(Command::SetZone {
+                id: NodeId(2),
+                zone: "dc 2".into()
+            })
+            .is_err()
+        );
+        let priority = ZonePriority {
+            zones: vec!["dc-1".into(), "dc-2".into()],
+            failback_after_ms: Some(60_000),
+        };
+        s.apply(Command::SetZonePriority(priority.clone())).unwrap();
+        assert_eq!(s.zone_priority, priority);
+        assert_eq!(
+            (
+                priority.rank("dc-1"),
+                priority.rank("dc-2"),
+                priority.rank("")
+            ),
+            (0, 1, 2)
+        );
+        let twice = ZonePriority {
+            zones: vec!["a".into(), "a".into()],
+            failback_after_ms: None,
+        };
+        assert_eq!(
+            s.apply(Command::SetZonePriority(twice)),
+            Err(ApplyError::DuplicateZone("a".into()))
+        );
+        assert_eq!(ZonePriority::default().rank("anything"), 0);
+    }
+
+    #[test]
+    fn relaxed_mode_degrades_through_an_ordinary_config_change() {
+        let mut s = cluster(2);
+        let degrade = Command::SetSyncDegraded { degraded: true };
+        assert_eq!(s.apply(degrade.clone()), Err(ApplyError::SyncModeStrict));
+
+        s.apply(Command::SetSyncMode {
+            mode: SyncMode::Relaxed,
+        })
+        .unwrap();
+        s.apply(degrade).unwrap();
+        let sync = s.sync.as_ref().unwrap();
+        assert_eq!((sync.current.k, sync.current.standbys.len()), (0, 0));
+        assert_eq!(
+            sync.unconfirmed.len(),
+            1,
+            "commits made under k = 1 stay covered"
+        );
+
+        // Back to synchronous replication when a standby returns.
+        s.apply(Command::SetSyncDegraded { degraded: false })
+            .unwrap();
+        let sync = s.sync.as_ref().unwrap();
+        assert_eq!(sync.current.standbys, [NodeId(2)].into());
+        assert_eq!(sync.unconfirmed.len(), 2);
+
+        // Strict mode turns a degradation off right away.
+        s.apply(Command::SetSyncDegraded { degraded: true })
+            .unwrap();
+        s.apply(Command::SetSyncMode {
+            mode: SyncMode::Strict,
+        })
+        .unwrap();
+        assert!(!s.sync_degraded);
+        assert_eq!(s.sync.as_ref().unwrap().current.k, 1);
+    }
+
+    #[test]
+    fn degraded_cluster_needs_the_old_primary_to_fail_over() {
+        let mut s = cluster(2);
+        s.apply(Command::SetSyncMode {
+            mode: SyncMode::Relaxed,
+        })
+        .unwrap();
+        s.apply(Command::SetSyncDegraded { degraded: true })
+            .unwrap();
+        let version = s.sync.as_ref().unwrap().current.version;
+        s.apply(Command::ConfirmSync { version }).unwrap();
+
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(2),
+            position: pos(90),
+        })
+        .unwrap();
+        assert!(
+            matches!(crate::decide(&s), crate::Decision::Wait { .. }),
+            "pg2 may lack commits"
+        );
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(1),
+            position: pos(120),
+        })
+        .unwrap();
+        assert!(matches!(crate::decide(&s), crate::Decision::Elect { .. }));
+        let elect = match crate::decide(&s) {
+            crate::Decision::Elect { winner, expected } => Command::Elect {
+                term: Term(2),
+                winner,
+                expected,
+            },
+            other => panic!("{other:?}"),
+        };
+        s.apply(elect).unwrap();
+        assert!(!s.sync_degraded, "a new primary starts synchronous");
+    }
+
+    #[test]
+    fn terms_must_advance_by_one() {
+        let mut s = cluster(3);
+        let err = s.apply(Command::BeginFailover { term: Term(5) });
+        assert_eq!(
+            err,
+            Err(ApplyError::StaleTerm {
+                expected: Term(2),
+                got: Term(5)
+            })
+        );
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        // The collecting phase cannot be superseded, or the reports received so far would be lost.
+        assert_eq!(
+            s.apply(Command::BeginFailover { term: Term(3) }),
+            Err(ApplyError::TransitionInProgress)
+        );
+    }
+
+    #[test]
+    fn promoting_winner_can_be_superseded() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(2),
+            position: pos(100),
+        })
+        .unwrap();
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(3),
+            position: pos(100),
+        })
+        .unwrap();
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner: NodeId(2),
+            expected: pos(100),
+        })
+        .unwrap();
+
+        s.apply(Command::BeginFailover { term: Term(3) }).unwrap();
+        let t = s.transition.as_ref().unwrap();
+        assert_eq!(
+            (t.term, t.from, t.phase),
+            (Term(3), NodeId(2), Phase::Collecting)
+        );
+        assert!(t.reports.is_empty());
+    }
+
+    #[test]
+    fn switchover_moves_to_collecting_when_old_primary_reports() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginSwitchover {
+            term: Term(2),
+            target: NodeId(3),
+        })
+        .unwrap();
+        let early = s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(2),
+            position: pos(1),
+        });
+        assert_eq!(early, Err(ApplyError::WrongPhase));
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(1),
+            position: pos(200),
+        })
+        .unwrap();
+        assert_eq!(s.transition.as_ref().unwrap().phase, Phase::Collecting);
+    }
+
+    #[test]
+    fn reports_from_an_unrecorded_newer_timeline_are_accepted() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        let ahead = WalPosition {
+            timeline: TimelineId(2),
+            lsn: Lsn(1),
+        };
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(2),
+            position: ahead,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn promotion_must_report_a_matching_history() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        for node in [2, 3] {
+            let position = pos(100);
+            s.apply(Command::ReportFrozen {
+                term: Term(2),
+                node: NodeId(node),
+                position,
+            })
+            .unwrap();
+        }
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner: NodeId(2),
+            expected: pos(100),
+        })
+        .unwrap();
+        let promoted = |history| Command::Promoted {
+            term: Term(2),
+            node: NodeId(2),
+            timeline: TimelineId(2),
+            history,
+        };
+        assert!(matches!(
+            s.apply(promoted(vec![])),
+            Err(ApplyError::BadTimelineHistory { .. })
+        ));
+        let wrong_parent = switch(3, 2, 100);
+        assert!(s.apply(promoted(vec![wrong_parent])).is_err());
+        s.apply(promoted(vec![switch(1, 2, 100)])).unwrap();
+        assert_eq!(s.timeline_history, vec![switch(1, 2, 100)]);
+    }
+
+    #[test]
+    fn winner_that_promoted_twice_is_accepted() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        for node in [2, 3] {
+            let position = pos(100);
+            s.apply(Command::ReportFrozen {
+                term: Term(2),
+                node: NodeId(node),
+                position,
+            })
+            .unwrap();
+        }
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner: NodeId(2),
+            expected: pos(100),
+        })
+        .unwrap();
+        // pg2 promoted to timeline 2, restarted before reporting, and promoted again to 3.
+        let history = vec![switch(1, 2, 100), switch(2, 3, 130)];
+        let promoted = Command::Promoted {
+            term: Term(2),
+            node: NodeId(2),
+            timeline: TimelineId(3),
+            history,
+        };
+        s.apply(promoted).unwrap();
+        assert!(!s.is_diverged(WalPosition {
+            timeline: TimelineId(2),
+            lsn: Lsn(130)
+        }));
+        assert!(s.is_diverged(WalPosition {
+            timeline: TimelineId(1),
+            lsn: Lsn(101)
+        }));
+    }
+}

@@ -1,0 +1,8 @@
+version: v1
+
+plugins:
+  - plugin: buf.build/community/neoeinstein-prost
+    out: ../crates/protocol/src
+
+  - plugin: buf.build/community/neoeinstein-tonic
+    out: ../crates/protocol/src

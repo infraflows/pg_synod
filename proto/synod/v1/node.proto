@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package synod.v1;
+
+import "synod/v1/types.proto";
+
+// synod.v1 node-to-node control plane: heartbeats and leases, controller proposals,
+// and read-consistency queries.
+service NodeService {
+  // Every node periodically sends a heartbeat with its runtime status to the Raft leader.
+  // When the sender is the current primary, the leader confirms it is still leader via
+  // ReadIndex before granting a lease.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+  // Forwards a cluster command to the Raft leader, which commits it and returns the state
+  // machine's verdict. Used by node controllers and by followers relaying writes.
+  rpc Propose(ProposeRequest) returns (ProposeResponse);
+  // Answered by the primary while it holds its lease: a WAL position at or after the end of
+  // every transaction it has acknowledged. A standby that has replayed up to it serves BEFORE
+  // reads. Other members forward the call to the primary.
+  rpc GetCommitPosition(GetCommitPositionRequest) returns (GetCommitPositionResponse);
+}
+
+message HeartbeatRequest {
+  // The receiver rejects requests with an incompatible protocol version.
+  uint32 protocol_version = 1;
+  uint64 node_id = 2;
+  NodeStatus status = 3;
+}
+
+message HeartbeatResponse {
+  uint64 raft_leader_id = 1;
+  // Whether the sender's lease was renewed. True only when the sender is the current
+  // primary and no primary transition is in progress. The primary computes the expiry
+  // from the time it sent the request plus the lease duration.
+  bool lease_granted = 2;
+  // Lease duration granted by this response, in milliseconds.
+  uint64 lease_ms = 3;
+}
+
+message ProposeRequest {
+  // The receiver rejects requests with an incompatible protocol version.
+  uint32 protocol_version = 1;
+  uint64 from_node_id = 2;
+  // postcard-encoded cluster::Command; protocol_version keeps both ends on the same encoding.
+  bytes command = 3;
+}
+
+message ProposeResponse {
+  // Why the state machine rejected the command; empty on success.
+  string rejected_reason = 1;
+}
+
+message GetCommitPositionRequest {
+  // The receiver rejects requests with an incompatible protocol version.
+  uint32 protocol_version = 1;
+  // Set by a member forwarding the call, so it is not forwarded again.
+  bool forwarded = 2;
+}
+
+message GetCommitPositionResponse {
+  // The primary's timeline and the commit position on it.
+  WalPosition position = 1;
+}
