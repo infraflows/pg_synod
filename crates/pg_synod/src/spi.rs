@@ -133,6 +133,14 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
     })
 }
 
+/// Version of the extension's SQL objects in this database, if it is created here.
+pub fn extension_version() -> Option<String> {
+    guarded("reading the extension version", || {
+        select_one::<String>("SELECT extversion::text FROM pg_extension WHERE extname = 'pg_synod'")
+    })
+    .flatten()
+}
+
 /// Explains why managed.conf does not take effect: other files that set the managed settings,
 /// or managed.conf not being included at all.
 pub fn managed_conf_problem() -> Option<String> {

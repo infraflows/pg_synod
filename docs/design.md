@@ -454,22 +454,38 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 `synodctl status` 显示集群级别，升级进行中会列出已经在新版本上的成员；`synod.cluster_status()` 和 `synod.members()` 也带 level 列。
 
+**扩展 SQL 的版本。** 扩展版本即 workspace 的版本（当前 0.1.0，第一个格式稳定的版本）。每个版本 pgrx 生成的 SQL 冻结在 `crates/pg_synod/sql/frozen/pg_synod--<版本>.sql`。版本之间的升级脚本放在 `crates/pg_synod/sql/pg_synod--<旧>--<新>.sql`，`cargo pgrx install` 会把它们一并安装。`make extension-check`（包含在 `make check` 中）在临时 PG 里比较数据库目录：函数签名、返回类型、默认值、易变性、严格性、并行安全性、权限、扩展成员对象和 schema 权限。它检查两件事：
+
+- 当前代码生成的 SQL 与当前版本的冻结副本一致。改了 SQL 却没有升版本，这一步会失败并给出 diff。
+- 每个更早的冻结版本经 `ALTER EXTENSION pg_synod UPDATE` 升级后，结果与全新安装完全一致。缺少升级路径、漏了权限、默认值不同，都会失败。
+
+改 SQL 的流程：
+
+1. 提高 Cargo.toml 的 version；
+2. 编写 `pg_synod--<旧>--<新>.sql`：签名和返回类型不变时用 `CREATE OR REPLACE FUNCTION`；参数类型或 OUT 列变化时先 DROP 再 CREATE，并按“权限”一节重新授权。新函数默认对 PUBLIC 可执行，所以管理函数要 `REVOKE`。
+3. `make schema-freeze` 冻结新版本的 SQL；这个版本发布之前，每次改 SQL 后都要重新冻结。
+4. `make extension-check`。
+
+删除 SQL 函数时，新库文件仍要保留它的 C 符号：检查需要用新库文件安装旧版本，真实升级时 `ALTER EXTENSION UPDATE` 之前旧函数也还在目录里。
+
+这套检查已经用一次不提交的实验验证过：改 SQL 不升版本、升版本不写脚本、脚本漏了 `REVOKE`，三种情况都会失败；补上 `REVOKE` 后通过。
+
 **滚动升级步骤**（每个成员都需要重启 PG，因为扩展通过 shared_preload_libraries 加载）：
 
 1. 逐个升级备库和 witness：安装新版本，重启，等它重新流复制（`synodctl status` 健康）；
 2. `synod.switchover(...)` 把主库切到已升级的成员；
 3. 升级旧主库；
-4. 最后一个成员升级后，leader 自动提升集群级别。
+4. 最后一个成员升级后，leader 自动提升集群级别；
+5. 在主库上执行 `ALTER EXTENSION pg_synod UPDATE`，目录变更经流复制到达备库。在此之前，返回类型变了的函数可能报错。主库的 pg_synod 进程发现 SQL 版本落后于库文件时，会在日志里提醒一次。
 
 **尚未完成。**
 
-- 扩展 SQL 对象的升级脚本：新版本若增改了 SQL 函数，需要提供 `pg_synod--旧版本--新版本.sql`，并在升级后执行 `ALTER EXTENSION pg_synod UPDATE`。这套机制还没有建立，目前只有一个版本。
 - 发版检查：用上一个发行版的 tag 构建旧二进制，与新版本组成混合集群，跑一遍故障转移和切换。这一步要等有了第一个发行版之后才能进行。
 
 ## 11. 路线
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商 |
-| 下一步 | 扩展 SQL 升级脚本与混合版本发版检查（完成滚动升级）、VIP/回调 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查 |
+| 下一步 | 混合版本发版检查（有了第一个发行版之后）、VIP/回调 |
 | 之后 | K8s Operator |

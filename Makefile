@@ -1,4 +1,4 @@
-.PHONY: proto proto-lint fmt lint test pgtest check
+.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check check
 
 # PostgreSQL major version used by the pg_synod targets; must be initialized with
 # `cargo pgrx init`. Supported: pg15 pg16 pg17 pg18.
@@ -27,5 +27,19 @@ test:
 pgtest:
 	cd crates/pg_synod && cargo pgrx test $(PG)
 
+# Release version of every crate, and of the extension's SQL.
+VERSION := $(shell sed -n 's/^version = "\(.*\)"$$/\1/p' Cargo.toml | head -1)
+PG_CONFIG = $(shell cargo pgrx info pg-config $(PG))
+
+# Freezes the extension SQL of the current version (see docs/design.md, section 10). Run it
+# when raising the version, and after each SQL change while that version is unreleased.
+schema-freeze:
+	cd crates/pg_synod && cargo pgrx schema $(PG) -o sql/frozen/pg_synod--$(VERSION).sql
+
+# The SQL of the current version matches its frozen copy, and every older version updates
+# to it exactly like a fresh install.
+extension-check:
+	scripts/extension-check.sh $(PG_CONFIG)
+
 # Full local gate.
-check: proto-lint lint test pgtest
+check: proto-lint lint test pgtest extension-check

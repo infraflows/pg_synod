@@ -17,6 +17,8 @@ use crate::{fence, files, flow, guc, spi};
 /// How long a proposal may take before the cycle moves on; the controller proposes again on a
 /// later cycle if the state has not changed.
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the primary compares the extension's SQL version with the library's.
+const SQL_VERSION_CHECK: Duration = Duration::from_secs(60);
 /// How long managed.conf may be written yet not in effect before the worker explains why.
 const CONF_EFFECT_GRACE: Duration = Duration::from_secs(5);
 
@@ -37,6 +39,10 @@ pub struct ControlLoop {
     streamed_at: Instant,
     /// Whether this server accepts each cluster setting value checked so far.
     setting_checks: BTreeMap<(String, String), bool>,
+    /// When the extension's SQL version was last compared with this library's.
+    sql_version_checked: Option<Instant>,
+    /// The outdated SQL version last reported, to say it once.
+    sql_version_reported: Option<String>,
 }
 
 impl ControlLoop {
@@ -52,6 +58,8 @@ impl ControlLoop {
             flow: cluster::flow::FlowControl::default(),
             streamed_at: Instant::now(),
             setting_checks: BTreeMap::new(),
+            sql_version_checked: None,
+            sql_version_reported: None,
         }
     }
 
@@ -126,6 +134,7 @@ impl ControlLoop {
 
         let state = node.cluster_state().borrow().as_ref().clone();
         self.note_membership(&state);
+        self.check_sql_version(!obs.in_recovery);
         if obs.wal_receiver_streaming || !obs.in_recovery {
             self.streamed_at = Instant::now();
         }
@@ -278,6 +287,31 @@ impl ControlLoop {
         self.stopping = true;
         // SAFETY: signals the postmaster, whose pid never changes while this worker runs.
         unsafe { libc::kill(pg_sys::PostmasterPid, libc::SIGINT) };
+    }
+
+    /// On the primary, once a minute: reminds to update the extension's SQL objects after
+    /// the library was upgraded. Standbys receive the update through replication.
+    fn check_sql_version(&mut self, primary: bool) {
+        if !primary
+            || self
+                .sql_version_checked
+                .is_some_and(|t| t.elapsed() < SQL_VERSION_CHECK)
+        {
+            return;
+        }
+        self.sql_version_checked = Some(Instant::now());
+        let library = env!("CARGO_PKG_VERSION");
+        match spi::extension_version() {
+            Some(sql) if sql != library => {
+                if self.sql_version_reported.as_deref() != Some(sql.as_str()) {
+                    warning!(
+                        "pg_synod: the extension's SQL objects are at version {sql}, the library at {library}; once every member runs {library}, run ALTER EXTENSION pg_synod UPDATE on the primary"
+                    );
+                    self.sql_version_reported = Some(sql);
+                }
+            }
+            _ => self.sql_version_reported = None,
+        }
     }
 
     fn problem(&mut self, message: String) {
