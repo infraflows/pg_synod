@@ -194,7 +194,7 @@ bin/
 | 模块 | 内容 |
 |---|---|
 | `lib.rs` | `_PG_init`：要求通过 `shared_preload_libraries` 加载，注册设置、保留 `synod` 前缀、申请共享内存、安装隔离 hook、注册后台进程、执行安全启动 |
-| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after` |
+| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`；`synod.callback`、`synod.callback_timeout` |
 | `worker.rs` | pg_synod 后台进程：在 ConsistentState 启动（备库上也运行），连接 `synod.database` 以执行 SQL；设置了 `synod.node_id` 时在 tokio 运行时上运行 Raft 节点（运行时线程屏蔽全部信号，不调用 PG），每个周期跑一次控制器循环 |
 | `control.rs` | 控制器循环：组装 `LocalObservation`，调用 `cluster::Controller`，执行动作（写 managed.conf 并 reload、promote、写任期标记、维护复制槽、隔离、关机、请求 rewind、提议命令）；managed.conf 写入后迟迟不生效时说明原因 |
 | `spi.rs` | 后台进程执行的 SQL。全部走只读 SPI：可写路径会分配事务 ID，在备库上直接报错，在主库上会让每个周期都产生一条提交并等待同步备库 |
@@ -203,6 +203,7 @@ bin/
 | `observe.rs` | 直接读共享内存：是否在恢复、flush/replay LSN、wal_receiver 是否在流复制 |
 | `read.rs` | 读一致性：共享内存中的提交位置、提交回调、`ExecutorStart_hook`、`synod.last_commit_lsn()`、`synod.wait_for_lsn()`、`synod.wait_for_primary()`，见第 5 节 |
 | `flow.rs` | 流控：共享内存中的提交延迟，写事务提交时按它睡眠 |
+| `callback.rs` | 用户回调：角色变化时按顺序运行 `synod.callback` 脚本，见“回调与 VIP” |
 | `api.rs` / `admin.rs` | `synod.version()`、`synod.local_status()`；`synod.bootstrap()`、`join(seed, role)`、`remove_member(id)`、`set_role(id, role)`、`set_weight(id, weight)`、`set_sync_mode(mode)`、`switchover(target)`、`set_setting(name, value)`、`settings()`、`set_zone(id, zone)`、`set_zone_priority(zones, failback_after_ms)`、`members()`、`cluster_status()`、`conninfo(target, ...)`（会话进程通过本机 gRPC 调用后台进程里的 AdminService） |
 | `managed_conf.rs` | 原子读写 `$PGDATA/pg_synod/managed.conf` |
 
@@ -330,6 +331,28 @@ psql -c "SELECT synod.conninfo('standby', 'app', 'alice', load_balance => true)"
 - 这样做是安全的，因为不该当主库的节点要么已被隔离（拒绝新连接），要么在恢复中（`read-write` 不会选中它）。
 
 实测（三个 PG18 数据节点 + witness，都开启 HTTP）：各端点的返回符合角色；primary 连接串落在主库，standby 连接串加负载均衡时分散到两个备库。硬杀主库后，同一个连接串约 14 s 后写入成功，落在新主库上；`/primary` 换成新主库，宕机节点的端口无响应。旧主库 rewind 后重新入组，`/replica` 和 `/sync` 返回 200。
+
+**回调与 VIP。** `synod.callback` 指向一个脚本，本节点启动、角色变化和停止时运行。调用方式与 Patroni 相同，现成的 Patroni 回调脚本可以直接使用：`<脚本> <action> <role> <集群名>`。
+
+- action：`on_start`（worker 启动后第一次确定角色）、`on_role_change`、`on_stop`（服务器停止之前）。
+- role：`primary`（集群已记录它为主库且它持有租约）、`replica`（在恢复中）、`demoted`（被隔离，即将关机并以备库身份重启）。提升过程中不报告，等新纪元记录之后才报 `primary`；租约短暂失效也不会来回报告。
+- 环境变量：`SYNOD_ACTION`、`SYNOD_ROLE`、`SYNOD_CLUSTER`、`SYNOD_NODE`、`SYNOD_NODE_ID`、`SYNOD_ZONE`、`SYNOD_PRIMARY`、`SYNOD_TIMELINE`、`PGDATA`。
+- 脚本在独立线程里按顺序执行，每次最多 `synod.callback_timeout`（默认 30 s），超时被杀。输出写到 `$PGDATA/pg_synod/callback.log`（超过 1 MB 时轮转），结果记入服务器日志。用文件而不用管道，是为了让留下后台进程的脚本不会卡住执行器。线程屏蔽了所有信号，PG 的信号处理只在 worker 主线程上运行；脚本本身的信号屏蔽是清空的。
+- 被隔离时（`demoted`）、服务器停止前（`on_stop`，包括为降级、rewind、重新 clone 而关机，以及管理员停库），worker 等脚本执行完再继续，最多等超时的两倍（排在前面的回调也要算进去）。这样旧主库会先释放 VIP，再关机；新主库要等故障检测和选举之后才产生。
+
+VIP 有两种做法：
+
+- 回调：`contrib/callbacks/vip.sh` 在成为主库时添加地址并发送免费 ARP，其余情况一律删除地址。它需要 root，示例里注明了只放行 `ip addr add/del` 和 `arping` 的 sudoers 写法。局限：主库的 PG 进程如果被直接杀掉（`kill -9`、OOM），回调没有机会运行，VIP 会留在旧主机上，直到旧主库重启时由 `on_start replica` 删除。这段时间新主库也持有 VIP，靠免费 ARP 把流量引过去。主机整体宕机则不受影响。
+- keepalived：`contrib/keepalived/keepalived.conf` 以 `/primary` 健康检查作为 track_script。检查失败的实例进入 FAULT 状态，只有真正的主库能持有 VIP。keepalived 以 root 运行，不需要 sudo，也没有上面的局限，在意这一点时推荐用它。
+
+实测（三个 PG18 数据节点 + witness，`vip.sh` 跑在模拟 `ip` 命令上）：
+
+| 场景 | 结果 |
+|---|---|
+| 组建集群 | VIP 只在 pg1 |
+| 切换到 pg2 | 依次为 `pg1 demoted`、`pg1 on_stop`、`pg1 on_start replica`、`pg2 on_role_change primary`；旧主库先释放，新主库后获得 |
+| 管理员停止主库 pg2 | `on_stop primary` 立即释放 VIP，6 s 后新主库获得 |
+| 主库 PG 被 kill -9 | 宕机期间两个节点都持有 VIP；旧主库重启后由 `on_start replica` 删除，只剩新主库 |
 
 **集群级设置。** `SELECT synod.set_setting('work_mem', '64MB')` 把设置写入 Raft 复制的集群状态，每个数据节点把它写进 managed.conf 并 reload；`synod.set_setting(name, NULL)` 删除。
 
@@ -486,6 +509,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查 |
-| 下一步 | 混合版本发版检查（有了第一个发行版之后）、VIP/回调 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP |
+| 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

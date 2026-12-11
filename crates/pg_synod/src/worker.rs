@@ -56,7 +56,9 @@ pub extern "C-unwind" fn pg_synod_worker_main(_arg: pg_sys::Datum) {
             warn_on_invalid_settings();
         }
     }
-    if let Some(raft) = raft {
+    if let Some(mut raft) = raft {
+        // The server is shutting down: let the callback release what it took, e.g. a VIP.
+        raft.control.stop_callbacks();
         raft.stop();
     }
     log!("pg_synod worker exiting");
@@ -154,7 +156,7 @@ fn raft_status(node: &SynodNode) -> (RaftState, u64, u64) {
 }
 
 /// Keeps every signal on the worker's main thread, where PostgreSQL's handlers expect it.
-fn block_signals() {
+pub(crate) fn block_signals() {
     // SAFETY: sigfillset initializes the set before pthread_sigmask reads it; both only touch
     // the calling thread's signal mask.
     unsafe {

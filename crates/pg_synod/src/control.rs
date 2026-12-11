@@ -12,7 +12,7 @@ use pgrx::prelude::*;
 use protocol::synod::v1 as pb;
 
 use crate::observe::Observation;
-use crate::{fence, files, flow, guc, spi};
+use crate::{callback, fence, files, flow, guc, spi};
 
 /// How long a proposal may take before the cycle moves on; the controller proposes again on a
 /// later cycle if the state has not changed.
@@ -43,6 +43,9 @@ pub struct ControlLoop {
     sql_version_checked: Option<Instant>,
     /// The outdated SQL version last reported, to say it once.
     sql_version_reported: Option<String>,
+    callbacks: callback::Callbacks,
+    /// What callbacks are told about the cluster, as of the latest cycle.
+    callback_context: callback::Context,
 }
 
 impl ControlLoop {
@@ -60,6 +63,8 @@ impl ControlLoop {
             setting_checks: BTreeMap::new(),
             sql_version_checked: None,
             sql_version_reported: None,
+            callbacks: callback::Callbacks::new(),
+            callback_context: callback::Context::default(),
         }
     }
 
@@ -135,6 +140,7 @@ impl ControlLoop {
         let state = node.cluster_state().borrow().as_ref().clone();
         self.note_membership(&state);
         self.check_sql_version(!obs.in_recovery);
+        self.report_role(&state, obs, node.lease_valid());
         if obs.wal_receiver_streaming || !obs.in_recovery {
             self.streamed_at = Instant::now();
         }
@@ -223,6 +229,10 @@ impl ControlLoop {
                     let terminated = spi::terminate_clients();
                     log!("pg_synod: fenced this node, terminated {terminated} client sessions");
                 }
+                // A virtual IP must leave this node before another one is promoted.
+                let job = self.callback_job();
+                self.callbacks.demote(job);
+                self.log_callbacks();
             }
             Action::ShutdownForDemotion => {
                 log!("pg_synod: shutting down so this node restarts as a standby");
@@ -285,8 +295,79 @@ impl ControlLoop {
 
     fn stop_server(&mut self) {
         self.stopping = true;
+        self.stop_callbacks();
         // SAFETY: signals the postmaster, whose pid never changes while this worker runs.
         unsafe { libc::kill(pg_sys::PostmasterPid, libc::SIGINT) };
+    }
+
+    /// Reports this node's role to the callback script once it is clear: a standby is a
+    /// replica, a writable node is the primary once the cluster recorded it and it holds its
+    /// lease. A writable node that may not be primary is fenced, which reports `demoted`.
+    fn report_role(&mut self, state: &ClusterState, obs: &Observation, lease_valid: bool) {
+        let me = self.controller.me();
+        let Some(member) = state.members.get(&me).filter(|m| m.role.has_data()) else {
+            return;
+        };
+        let primary = state.epoch.as_ref().map(|e| e.primary);
+        self.callback_context = callback::Context {
+            cluster: state.cluster_id.clone().unwrap_or_default(),
+            node: member.name.clone(),
+            node_id: me.0,
+            zone: member.zone.clone(),
+            primary: primary
+                .and_then(|id| state.members.get(&id))
+                .map(|m| m.name.clone())
+                .unwrap_or_default(),
+            timeline: obs.position.timeline.0,
+        };
+        let role = if obs.in_recovery {
+            callback::Role::Replica
+        } else if state.transition.is_none() && primary == Some(me) && lease_valid {
+            callback::Role::Primary
+        } else {
+            self.log_callbacks();
+            return;
+        };
+        let job = self.callback_job();
+        self.callbacks.observe(role, job);
+        self.log_callbacks();
+    }
+
+    /// Builds the callback job for an action and role, if a script is set.
+    fn callback_job(
+        &self,
+    ) -> impl FnOnce(callback::Action, callback::Role) -> Option<callback::Job> + use<> {
+        let script = guc::callback();
+        let context = self.callback_context.clone();
+        let data_dir = self.data_dir.clone();
+        let timeout = guc::callback_timeout();
+        move |action, role| {
+            Some(callback::Job {
+                script: script?,
+                action,
+                role,
+                context,
+                data_dir,
+                timeout,
+            })
+        }
+    }
+
+    /// Runs `on_stop` before the server stops, once, and waits for it.
+    pub fn stop_callbacks(&mut self) {
+        let job = self.callback_job();
+        self.callbacks.stop(job);
+        self.log_callbacks();
+    }
+
+    fn log_callbacks(&self) {
+        for outcome in self.callbacks.take_outcomes() {
+            if outcome.ok {
+                log!("pg_synod: {}", outcome.message);
+            } else {
+                warning!("pg_synod: {}", outcome.message);
+            }
+        }
     }
 
     /// On the primary, once a minute: reminds to update the extension's SQL objects after

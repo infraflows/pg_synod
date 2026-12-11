@@ -63,6 +63,12 @@ pub static SEEDS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::n
 /// Zone (data center, availability zone) of this node, recorded when it joins.
 pub static ZONE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
+/// Script run when this node starts, changes role or stops; see the `callback` module.
+pub static CALLBACK: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// How long a callback may run before it is killed, in milliseconds.
+pub static CALLBACK_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(30_000);
+
 /// Address of the HTTP health endpoints, e.g. `0.0.0.0:8008`; empty serves none.
 pub static HTTP_ADDRESS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
@@ -168,6 +174,24 @@ pub fn register() {
         &ZONE,
         GucContext::Sighup,
         GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.callback",
+        c"Script run when this node starts, changes role or stops, e.g. to move a virtual IP.",
+        c"Called like Patroni's callbacks: <script> on_start|on_role_change|on_stop primary|replica|demoted <cluster>, with SYNOD_* variables in the environment. Output goes to pg_synod/callback.log.",
+        &CALLBACK,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_int_guc(
+        c"synod.callback_timeout",
+        c"How long synod.callback may run before it is killed.",
+        c"The worker waits this long at most for the callback when this node is fenced or stops.",
+        &CALLBACK_TIMEOUT_MS,
+        1_000,
+        600_000,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
     );
     GucRegistry::define_string_guc(
         c"synod.http_address",
@@ -332,6 +356,16 @@ pub fn http_address() -> Option<std::net::SocketAddr> {
             );
         })
         .ok()
+}
+
+/// `synod.callback`, if set; a relative path is taken from the data directory.
+pub fn callback() -> Option<std::path::PathBuf> {
+    let script = string(&CALLBACK);
+    (!script.is_empty()).then(|| crate::files::data_dir().join(script))
+}
+
+pub fn callback_timeout() -> std::time::Duration {
+    std::time::Duration::from_millis(u64::try_from(CALLBACK_TIMEOUT_MS.get()).unwrap_or(30_000))
 }
 
 pub fn local_address() -> String {

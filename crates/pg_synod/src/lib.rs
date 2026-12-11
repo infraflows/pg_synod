@@ -13,6 +13,7 @@ use pgrx::prelude::*;
 
 mod admin;
 mod api;
+mod callback;
 mod control;
 mod fence;
 mod files;
@@ -264,6 +265,107 @@ mod tests {
     )]
     fn conninfo_rejects_unknown_targets() {
         Spi::run("SELECT synod.conninfo('leader')").unwrap();
+    }
+
+    /// A scratch data directory with a callback script whose body is `body`.
+    fn callback_dir(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pg_synod_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("callback.sh");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, script)
+    }
+
+    fn callback_job(
+        dir: &std::path::Path,
+        script: &std::path::Path,
+        timeout_ms: u64,
+    ) -> impl Fn(crate::callback::Action, crate::callback::Role) -> Option<crate::callback::Job>
+    {
+        let (dir, script) = (dir.to_owned(), script.to_owned());
+        move |action, role| {
+            Some(crate::callback::Job {
+                script: script.clone(),
+                action,
+                role,
+                context: crate::callback::Context {
+                    cluster: "demo".into(),
+                    node: "pg2".into(),
+                    node_id: 2,
+                    zone: "dc1".into(),
+                    primary: "pg1".into(),
+                    timeline: 3,
+                },
+                data_dir: dir.clone(),
+                timeout: Duration::from_millis(timeout_ms),
+            })
+        }
+    }
+
+    #[pg_test]
+    fn callbacks_get_patroni_arguments_and_their_failures_are_reported() {
+        use crate::callback::{Action, Role, run};
+        let (dir, script) = callback_dir(
+            "callback_args",
+            r#"echo "$1 $2 $3 $SYNOD_NODE $SYNOD_ZONE $SYNOD_PRIMARY $SYNOD_TIMELINE" >> "$PGDATA/seen""#,
+        );
+        let job = callback_job(&dir, &script, 5_000);
+        let outcome = run(&job(Action::RoleChange, Role::Primary).unwrap());
+        assert!(outcome.ok, "{outcome:?}");
+        let seen = std::fs::read_to_string(dir.join("seen")).unwrap();
+        assert_eq!(seen, "on_role_change primary demo pg2 dc1 pg1 3\n");
+
+        std::fs::write(&script, "#!/bin/sh\necho broken >&2\nexit 3\n").unwrap();
+        let outcome = run(&job(Action::Start, Role::Replica).unwrap());
+        assert!(
+            !outcome.ok && outcome.message.contains("exited with code 3"),
+            "{outcome:?}"
+        );
+        let log = std::fs::read_to_string(dir.join("pg_synod/callback.log")).unwrap();
+        assert!(log.contains("broken"), "{log}");
+
+        std::fs::write(&script, "#!/bin/sh\nsleep 5\n").unwrap();
+        let started = Instant::now();
+        let outcome = run(&callback_job(&dir, &script, 300)(Action::Stop, Role::Replica).unwrap());
+        assert!(
+            !outcome.ok && outcome.message.contains("killed after 0.3 s"),
+            "{outcome:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[pg_test]
+    fn callbacks_run_in_order_and_fencing_waits_for_them() {
+        use crate::callback::{Callbacks, Role};
+        let (dir, script) = callback_dir(
+            "callback_order",
+            r#"sleep 0.2; echo "$1 $2" >> "$PGDATA/events""#,
+        );
+        let job = callback_job(&dir, &script, 5_000);
+        let events = || std::fs::read_to_string(dir.join("events")).unwrap_or_default();
+        let mut callbacks = Callbacks::new();
+        callbacks.observe(Role::Replica, &job);
+        callbacks.observe(Role::Replica, &job); // unchanged: nothing to report
+        callbacks.observe(Role::Primary, &job);
+        // Fencing returns only once the script ran, after the ones queued before it.
+        callbacks.demote(&job);
+        assert_eq!(
+            events(),
+            "on_start replica\non_role_change primary\non_role_change demoted\n"
+        );
+        callbacks.stop(&job);
+        callbacks.stop(&job); // once
+        assert!(
+            events().ends_with("on_role_change demoted\non_stop demoted\n"),
+            "{}",
+            events()
+        );
+        assert_eq!(callbacks.take_outcomes().len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[pg_test(error = "invalid value for parameter \"work_mem\": \"lots\"")]

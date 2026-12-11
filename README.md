@@ -5,7 +5,7 @@ PostgreSQL 内置高可用集群扩展，用 Rust 实现。目标与 MySQL Group
 - 控制面：内嵌 Raft，管理成员、主库任期与同步配置
 - 数据面：PG 原生物理流复制，加上自动维护的 quorum 同步提交
 - 故障转移：冻结 → 收集 → 选主 → 提升，保证 RPO = 0；可选宽松模式，无备库时降级为异步
-- 接入：Patroni 同名的 HTTP 健康端点供 HAProxy 使用，`/metrics` 提供 Prometheus 指标；`synodctl conninfo` 生成多主机 libpq 连接串
+- 接入：与 Patroni 兼容的角色变化回调（`contrib/` 里有 VIP 脚本和 keepalived 示例）；Patroni 同名的 HTTP 健康端点供 HAProxy 使用，`/metrics` 提供 Prometheus 指标；`synodctl conninfo` 生成多主机 libpq 连接串
 - 运维：集群级 GUC 下发（各节点用 PG 自己校验后写入）；多机房 zone 优先级与自动回切
 - 升级：日志与状态以可演进的编码存储，功能级别在全员升级后自动提升，支持滚动升级
 - 自动重新入组：分叉时 pg_rewind，WAL 已回收或 rewind 失败时安全地重新 clone
@@ -32,4 +32,6 @@ make extension-check  # 扩展 SQL 与冻结副本一致，旧版本经升级脚
 | `crates/consensus` | Raft 节点：openraft + redb + tonic，复制集群状态 |
 | `crates/protocol` | 生成的 prost/tonic 代码，以及与 cluster 类型的转换 |
 | `crates/pg_synod` | pgrx 扩展：设置、共享内存、后台进程（运行 Raft 节点）、SQL API |
+| `contrib` | 回调示例（VIP）与 keepalived 配置 |
+| `scripts` | `extension-check.sh`：扩展 SQL 的版本与升级检查 |
 | `bin/synodctl` | 命令行工具：`preflight`（pg_rewind、重新 clone）、`clone`（创建新成员）、`status`（集群状态与健康检查）、`conninfo`（多主机连接串）、`witness`（仲裁节点） |
