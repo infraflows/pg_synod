@@ -4,9 +4,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// A cluster command replicated through Raft and applied to [`cluster::ClusterState`].
+/// A cluster command replicated through Raft and applied to [`cluster::ClusterState`]. Kept as
+/// JSON inside log entries; see the `codec` module.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Request(pub cluster::Command);
+pub struct Request(#[serde(with = "crate::codec::json_bytes")] pub cluster::Command);
 
 impl fmt::Display for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

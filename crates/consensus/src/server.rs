@@ -10,7 +10,6 @@ use cluster::{ClusterState, Command, Phase, TransitionKind};
 use openraft::async_runtime::WatchReceiver;
 use openraft::raft::{AppendEntriesRequest, TransferLeaderRequest, VoteRequest};
 use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
-use protocol::PROTOCOL_VERSION;
 use protocol::convert::{admin_state_from_i32, role_from_i32, sync_mode_from_i32};
 use protocol::raft::v1 as raftpb;
 use protocol::raft::v1::raft_service_server::{RaftService, RaftServiceServer};
@@ -19,6 +18,7 @@ use protocol::synod::v1::admin_service_client::AdminServiceClient;
 use protocol::synod::v1::admin_service_server::{AdminService, AdminServiceServer};
 use protocol::synod::v1::node_service_client::NodeServiceClient;
 use protocol::synod::v1::node_service_server::{NodeService, NodeServiceServer};
+use protocol::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{Request, Response, Status};
@@ -48,11 +48,12 @@ pub(crate) async fn serve(
 }
 
 fn check_version(version: u32) -> Result<(), Status> {
-    if version == PROTOCOL_VERSION {
+    if (MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&version) {
         Ok(())
     } else {
         Err(Status::failed_precondition(format!(
-            "protocol version {version} is not supported (expected {PROTOCOL_VERSION})"
+            "protocol version {version} is not supported \
+             ({MIN_PROTOCOL_VERSION} to {PROTOCOL_VERSION} are)"
         )))
     }
 }
@@ -403,6 +404,7 @@ pub fn status_response(
             }
         }),
         raft_leader_id: raft_leader.unwrap_or(0),
+        cluster_level: state.level(),
         settings: state
             .settings
             .iter()
@@ -439,7 +441,8 @@ impl NodeService for NodeServer {
     ) -> Result<Response<pb::ProposeResponse>, Status> {
         let request = request.into_inner();
         check_version(request.protocol_version)?;
-        let command: Command = decode(&request.command)?;
+        let command: Command = codec::decode_json(&request.command)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let rejected_reason = match self.0.propose(command).await {
             Ok(()) => String::new(),
             Err(crate::Error::Rejected(reason)) => reason,

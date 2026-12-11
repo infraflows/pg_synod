@@ -108,6 +108,7 @@ impl From<cluster::Member> for pb::Member {
             weight: m.weight.into(),
             zone: m.zone,
             admin: pb::AdminState::from(m.admin).into(),
+            level: m.level,
         }
     }
 }
@@ -131,6 +132,7 @@ impl TryFrom<pb::Member> for cluster::Member {
             weight,
             zone: m.zone,
             admin: admin_state_from_i32(m.admin)?,
+            level: m.level.max(1),
         })
     }
 }

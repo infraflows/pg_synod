@@ -104,6 +104,9 @@ pub struct NodeConfig {
     pub http_listen: Option<SocketAddr>,
     /// Metrics of the embedder's own, appended to `/metrics`.
     pub extra_metrics: Option<MetricsProbe>,
+    /// Highest cluster feature level this node supports: `cluster::LEVEL`, or another value
+    /// in tests that play an older or newer release.
+    pub software_level: u32,
 }
 
 /// Timing of the node's own background loops.
@@ -146,6 +149,7 @@ impl NodeConfig {
             commit_probe: None,
             http_listen: None,
             extra_metrics: None,
+            software_level: cluster::LEVEL,
         }
     }
 
@@ -200,6 +204,9 @@ pub(crate) struct Inner {
     pub(crate) transport: Transport,
     pub(crate) commit_probe: Option<CommitProbe>,
     pub(crate) extra_metrics: Option<MetricsProbe>,
+    pub(crate) software_level: u32,
+    /// When this node last proposed its software level, to retry at a modest pace.
+    pub(crate) level_reported_at: Mutex<Option<Instant>>,
     /// Channels by member address; see [`Inner::channel`].
     channels: Mutex<BTreeMap<String, Channel>>,
 }
@@ -241,6 +248,14 @@ impl SynodNode {
         let (log_store, state_machine) = store::open(&config.data_path, config.id)?;
         let storage = log_store.closed_signal();
         let state = state_machine.subscribe();
+        let level = state.borrow().level();
+        if level > config.software_level {
+            return Err(Error::Invalid(format!(
+                "the cluster runs at feature level {level}, but this pg_synod supports up to \
+                 level {}; upgrade it",
+                config.software_level
+            )));
+        }
         let raft_config = Arc::new(config.raft.clone().validate().map_err(Error::raft)?);
         let raft = Raft::new(
             config.id,
@@ -267,6 +282,8 @@ impl SynodNode {
             transport: config.transport.clone(),
             commit_probe: config.commit_probe.clone(),
             extra_metrics: config.extra_metrics.clone(),
+            software_level: config.software_level,
+            level_reported_at: Mutex::new(None),
             channels: Mutex::new(BTreeMap::new()),
         });
         let (stop_server, stopped) = oneshot::channel();
@@ -484,7 +501,7 @@ impl Inner {
                 let request = pb::ProposeRequest {
                     protocol_version: PROTOCOL_VERSION,
                     from_node_id: self.id,
-                    command: codec::encode(command)?,
+                    command: codec::encode_json(command)?,
                 };
                 let reply = NodeServiceClient::new(self.channel(&addr)?)
                     .propose(request)
@@ -500,6 +517,18 @@ impl Inner {
 
     /// Commits `command` on this node, which must be the leader.
     async fn write_local(&self, command: Command) -> Result<(), Error> {
+        // A command the cluster's level does not have yet must not reach the log: members
+        // still on an older release could not read it.
+        let level = self.state.borrow().level();
+        if command.min_level() > level {
+            return Err(Error::Rejected(
+                cluster::ApplyError::LevelTooLow {
+                    needed: command.min_level(),
+                    cluster: level,
+                }
+                .to_string(),
+            ));
+        }
         let response = self
             .raft
             .client_write(Request(command))

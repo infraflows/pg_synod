@@ -1,0 +1,153 @@
+[
+  {
+    "Bootstrap": {
+      "cluster_id": "demo",
+      "member": {
+        "id": 1,
+        "name": "pg1",
+        "raft_addr": "10.0.0.1:7432",
+        "pg_conninfo": "host=10.0.0.1",
+        "role": "Voter",
+        "weight": 50,
+        "zone": "dc1",
+        "admin": "Online",
+        "level": 1
+      },
+      "timeline": 1
+    }
+  },
+  {
+    "AddMember": {
+      "id": 2,
+      "name": "pg2",
+      "raft_addr": "10.0.0.2:7432",
+      "pg_conninfo": "host=10.0.0.2",
+      "role": "Learner",
+      "weight": 70,
+      "zone": "dc2",
+      "admin": "Online",
+      "level": 1
+    }
+  },
+  {
+    "RemoveMember": {
+      "id": 4
+    }
+  },
+  {
+    "SetRole": {
+      "id": 2,
+      "role": "Voter"
+    }
+  },
+  {
+    "SetAdmin": {
+      "id": 3,
+      "admin": "Maintenance"
+    }
+  },
+  {
+    "SetWeight": {
+      "id": 2,
+      "weight": 90
+    }
+  },
+  {
+    "BeginFailover": {
+      "term": 2
+    }
+  },
+  {
+    "BeginSwitchover": {
+      "term": 3,
+      "target": 2
+    }
+  },
+  {
+    "ReportFrozen": {
+      "term": 2,
+      "node": 2,
+      "position": {
+        "timeline": 1,
+        "lsn": 50331744
+      }
+    }
+  },
+  {
+    "Elect": {
+      "term": 2,
+      "winner": 2,
+      "expected": {
+        "timeline": 1,
+        "lsn": 50331744
+      }
+    }
+  },
+  {
+    "Promoted": {
+      "term": 2,
+      "node": 2,
+      "timeline": 2,
+      "history": [
+        {
+          "from": 1,
+          "to": 2,
+          "at": 50331744
+        }
+      ]
+    }
+  },
+  {
+    "ConfirmSync": {
+      "version": 4
+    }
+  },
+  {
+    "SetSyncMode": {
+      "mode": "Relaxed"
+    }
+  },
+  {
+    "SetSyncDegraded": {
+      "degraded": true
+    }
+  },
+  {
+    "SetSetting": {
+      "name": "work_mem",
+      "value": "64MB"
+    }
+  },
+  {
+    "SetSetting": {
+      "name": "work_mem",
+      "value": null
+    }
+  },
+  {
+    "SetZone": {
+      "id": 3,
+      "zone": "dc1"
+    }
+  },
+  {
+    "SetZonePriority": {
+      "zones": [
+        "dc1",
+        "dc2"
+      ],
+      "failback_after_ms": 60000
+    }
+  },
+  {
+    "ReportLevel": {
+      "id": 2,
+      "level": 1
+    }
+  },
+  {
+    "RaiseLevel": {
+      "level": 1
+    }
+  }
+]

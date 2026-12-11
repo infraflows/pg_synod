@@ -336,6 +336,7 @@ fn members() -> TableIterator<
         name!(weight, i32),
         name!(admin, String),
         name!(zone, String),
+        name!(level, i32),
         name!(is_primary, bool),
         name!(raft_addr, String),
         name!(pg_conninfo, String),
@@ -360,6 +361,7 @@ fn members() -> TableIterator<
                 i32::try_from(m.weight).unwrap_or(i32::MAX),
                 admin.to_owned(),
                 m.zone,
+                i32::try_from(m.level.max(1)).unwrap_or(i32::MAX),
                 primary == Some(m.id),
                 m.raft_addr,
                 m.pg_conninfo,
@@ -385,6 +387,7 @@ fn cluster_status() -> TableIterator<
         name!(transition_phase, Option<String>),
         name!(sync_mode, Option<String>),
         name!(sync_degraded, bool),
+        name!(level, i32),
     ),
 > {
     let s = status();
@@ -417,6 +420,7 @@ fn cluster_status() -> TableIterator<
                 _ => "strict".to_owned(),
             }),
         s.sync.as_ref().is_some_and(|x| x.degraded),
+        i32::try_from(s.cluster_level.max(1)).unwrap_or(i32::MAX),
     ))
 }
 

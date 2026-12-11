@@ -57,6 +57,10 @@ pub struct Member {
     pub weight: u8,
     pub zone: String,
     pub admin: AdminState,
+    /// Highest cluster feature level this member's software supports (`crate::LEVEL` of
+    /// its build); reported again when it restarts on another release.
+    #[serde(default = "crate::state::first_level")]
+    pub level: u32,
 }
 
 impl Member {
@@ -76,6 +80,7 @@ impl Member {
             weight: 50,
             zone: String::new(),
             admin: AdminState::Online,
+            level: crate::LEVEL,
         }
     }
 

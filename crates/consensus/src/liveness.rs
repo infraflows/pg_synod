@@ -181,7 +181,40 @@ pub(crate) async fn heartbeat_loop(inner: Arc<Inner>) {
     loop {
         interval.tick().await;
         inner.send_heartbeat().await;
+        report_level(&inner);
     }
+}
+
+/// How often a member retries reporting its software level.
+const LEVEL_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Tells the cluster this node's software level when its record differs, e.g. after an
+/// upgrade, so the leader can raise the cluster's level once every member has it.
+fn report_level(inner: &Arc<Inner>) {
+    let recorded = inner
+        .state
+        .borrow()
+        .members
+        .get(&MemberId(inner.id))
+        .map(|m| m.level);
+    if recorded.is_none_or(|level| level == inner.software_level) {
+        return;
+    }
+    {
+        let mut at = inner.level_reported_at.lock().expect("level report lock");
+        if at.is_some_and(|at| at.elapsed() < LEVEL_REPORT_INTERVAL) {
+            return;
+        }
+        *at = Some(std::time::Instant::now());
+    }
+    let inner = inner.clone();
+    tokio::spawn(async move {
+        let command = Command::ReportLevel {
+            id: MemberId(inner.id),
+            level: inner.software_level,
+        };
+        let _ = inner.propose(command).await;
+    });
 }
 
 pub(crate) async fn duty_loop(inner: Arc<Inner>) {
@@ -234,6 +267,11 @@ impl Duties {
                 self.watch_primary(inner, &state, &peers, now)
                     .or_else(|| self.watch_sync(inner, &state, &peers, now))
                     .or_else(|| self.watch_zone(inner, &state, &peers, now))
+                    .or_else(|| {
+                        state
+                            .level_to_raise()
+                            .map(|level| Command::RaiseLevel { level })
+                    })
             }
             Some(t) => {
                 self.detector = None;

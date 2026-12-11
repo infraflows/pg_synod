@@ -38,6 +38,12 @@ const COMMITTED: &str = "committed";
 const LAST_PURGED: &str = "last_purged";
 const STATE: &str = "state";
 const NODE_ID: &str = "node_id";
+const FORMAT: &str = "format";
+
+/// Version of this file's layout: which tables and keys exist and how they are encoded. A
+/// release that changes it migrates older files on open; a file from a newer release is
+/// refused rather than misread.
+pub const STORAGE_FORMAT: u32 = 1;
 const SNAPSHOT: &str = "snapshot";
 
 fn db_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
@@ -63,6 +69,7 @@ pub fn open(path: &Path, node_id: u64) -> io::Result<(LogStore, StateMachine)> {
     tx.open_table(META).map_err(db_err)?;
     tx.commit().map_err(db_err)?;
 
+    check_format(&db, path)?;
     match read_meta::<u64>(&db, NODE_ID)? {
         None => write_meta(&db, &[(NODE_ID, encode(&node_id)?)])?,
         Some(owner) if owner == node_id => {}
@@ -86,6 +93,29 @@ pub fn open(path: &Path, node_id: u64) -> io::Result<(LogStore, StateMachine)> {
         published: Arc::new(published),
     };
     Ok((LogStore { db }, sm))
+}
+
+/// Records the format in a new file; refuses files it cannot read.
+fn check_format(db: &Database, path: &Path) -> io::Result<()> {
+    let invalid = |message: String| io::Error::new(io::ErrorKind::InvalidData, message);
+    match read_meta::<u32>(db, FORMAT)? {
+        Some(STORAGE_FORMAT) => Ok(()),
+        Some(newer) if newer > STORAGE_FORMAT => Err(invalid(format!(
+            "{} has storage format {newer}, from a newer pg_synod; this one reads up to \
+             format {STORAGE_FORMAT}",
+            path.display()
+        ))),
+        Some(older) => Err(invalid(format!(
+            "{} has storage format {older}, which this pg_synod cannot migrate",
+            path.display()
+        ))),
+        None if read_meta::<u64>(db, NODE_ID)?.is_some() => Err(invalid(format!(
+            "{} was written by a pre-release pg_synod without a storage format; remove it \
+             and add this node to the cluster again",
+            path.display()
+        ))),
+        None => write_meta(db, &[(FORMAT, encode(&STORAGE_FORMAT)?)]),
+    }
 }
 
 fn read_meta<T: DeserializeOwned>(db: &Database, key: &str) -> io::Result<Option<T>> {
@@ -271,6 +301,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 struct StoredState {
     last_applied: Option<LogIdOf<TypeConfig>>,
     last_membership: StoredMembershipOf<TypeConfig>,
+    /// JSON inside the postcard encoding; see the `codec` module.
+    #[serde(with = "crate::codec::json_bytes")]
     cluster: cluster::ClusterState,
 }
 
@@ -412,5 +444,56 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             meta: s.meta,
             snapshot: s.data,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_meta<T: Serialize>(path: &Path, key: &str, value: &T) {
+        let db = Database::create(path).unwrap();
+        write_meta(&db, &[(key, encode(value).unwrap())]).unwrap();
+    }
+
+    fn open_error(path: &Path) -> String {
+        match open(path, 1) {
+            Ok(_) => panic!("{} opened", path.display()),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn new_files_record_the_format_and_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.redb");
+        drop(open(&path, 1).unwrap());
+        let db = Database::create(&path).unwrap();
+        assert_eq!(read_meta::<u32>(&db, FORMAT).unwrap(), Some(STORAGE_FORMAT));
+        drop(db);
+        drop(open(&path, 1).unwrap());
+    }
+
+    #[test]
+    fn files_from_newer_releases_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.redb");
+        drop(open(&path, 1).unwrap());
+        set_meta(&path, FORMAT, &(STORAGE_FORMAT + 1));
+        assert!(open_error(&path).contains("from a newer pg_synod"));
+    }
+
+    #[test]
+    fn unversioned_files_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft.redb");
+        {
+            let db = Database::create(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            tx.open_table(META).unwrap();
+            tx.commit().unwrap();
+            write_meta(&db, &[(NODE_ID, encode(&1u64).unwrap())]).unwrap();
+        }
+        assert!(open_error(&path).contains("pre-release"));
     }
 }

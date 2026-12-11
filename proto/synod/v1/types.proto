@@ -65,6 +65,8 @@ message Member {
   uint32 weight = 6;
   string zone = 7;
   AdminState admin = 8;
+  // Highest cluster feature level the member's software supports; 0 reads as 1.
+  uint32 level = 9;
 }
 
 // Runtime status reported by each node with its heartbeat. Used for observability and

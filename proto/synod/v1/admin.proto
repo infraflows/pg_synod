@@ -57,6 +57,8 @@ message GetStatusResponse {
   // Cluster-wide PostgreSQL settings.
   map<string, string> settings = 7;
   ZonePriority zone_priority = 8;
+  // Cluster feature level: the highest every member supports once the leader raised it.
+  uint32 cluster_level = 9;
 }
 
 message ZonePriority {

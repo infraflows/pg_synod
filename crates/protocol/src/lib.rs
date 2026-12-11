@@ -22,6 +22,11 @@ pub mod convert;
 
 pub use convert::ConvertError;
 
-/// Protocol version. Carried by heartbeats and Raft requests; incompatible nodes are
-/// refused when joining.
+/// Protocol version: how messages are framed. Carried by heartbeats and Raft requests.
+/// Receivers accept every version from [`MIN_PROTOCOL_VERSION`] on, so a release that raises
+/// it still talks to the previous one during a rolling upgrade. Features are negotiated
+/// separately, by the cluster feature level (`cluster::LEVEL`).
 pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Oldest protocol version this release still accepts.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;

@@ -32,6 +32,10 @@ pub struct StatusView {
     pub failback_after_ms: Option<u64>,
     /// Cluster-wide PostgreSQL settings.
     pub settings: BTreeMap<String, String>,
+    /// Cluster feature level, and members whose software supports a higher one (a rolling
+    /// upgrade in progress).
+    pub level: u32,
+    pub upgraded: Vec<String>,
     pub health: Health,
 }
 
@@ -261,6 +265,14 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
         zone_priority: priority.zones,
         failback_after_ms: Some(priority.failback_after_ms).filter(|ms| *ms > 0),
         settings: status.settings.clone().into_iter().collect(),
+        level: status.cluster_level.max(1),
+        upgraded: status
+            .members
+            .iter()
+            .filter_map(|m| m.member.as_ref())
+            .filter(|m| m.level > status.cluster_level.max(1))
+            .map(|m| m.name.clone())
+            .collect(),
         health: Health {
             healthy: problems.is_empty(),
             problems,
@@ -323,6 +335,15 @@ pub fn render_text(view: &StatusView) -> String {
             }
         }
     }
+    let upgrade = if view.upgraded.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "   (upgrade in progress: {} on a newer release)",
+            view.upgraded.join(", ")
+        )
+    };
+    let _ = writeln!(out, "level       {}{upgrade}", view.level);
     if !view.zone_priority.is_empty() {
         let failback = view.failback_after_ms.map_or_else(
             || "   (no failback)".to_owned(),
@@ -564,6 +585,7 @@ mod tests {
             raft_leader_id: 2,
             settings: Default::default(),
             zone_priority: None,
+            cluster_level: 1,
         }
     }
 
@@ -619,6 +641,20 @@ mod tests {
         );
         assert!(text.contains("settings    work_mem=64MB"), "{text}");
         assert!(text.contains("pg2   voter    dc1"), "{text}");
+    }
+
+    #[test]
+    fn a_rolling_upgrade_is_shown_but_is_not_a_problem() {
+        let mut s = healthy();
+        s.members[1].member.as_mut().unwrap().level = 2;
+        let v = view(&s);
+        assert!(v.health.healthy);
+        assert_eq!(v.upgraded, ["pg2"]);
+        let text = render_text(&v);
+        assert!(
+            text.contains("level       1   (upgrade in progress: pg2 on a newer release)"),
+            "{text}"
+        );
     }
 
     #[test]

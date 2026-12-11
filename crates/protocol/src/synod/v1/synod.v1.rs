@@ -32,6 +32,9 @@ pub struct Member {
     pub zone: ::prost::alloc::string::String,
     #[prost(enumeration="AdminState", tag="8")]
     pub admin: i32,
+    /// Highest cluster feature level the member's software supports; 0 reads as 1.
+    #[prost(uint32, tag="9")]
+    pub level: u32,
 }
 /// Runtime status reported by each node with its heartbeat. Used for observability and
 /// failure detection only; it never enters the Raft state machine.
@@ -223,6 +226,9 @@ pub struct GetStatusResponse {
     pub settings: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
     #[prost(message, optional, tag="8")]
     pub zone_priority: ::core::option::Option<ZonePriority>,
+    /// Cluster feature level: the highest every member supports once the leader raised it.
+    #[prost(uint32, tag="9")]
+    pub cluster_level: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ZonePriority {
@@ -423,7 +429,7 @@ pub struct ProposeRequest {
     pub protocol_version: u32,
     #[prost(uint64, tag="2")]
     pub from_node_id: u64,
-    /// postcard-encoded cluster::Command; protocol_version keeps both ends on the same encoding.
+    /// JSON-encoded cluster::Command, readable across releases (see consensus::codec).
     #[prost(bytes="vec", tag="3")]
     pub command: ::prost::alloc::vec::Vec<u8>,
 }

@@ -28,7 +28,7 @@ pub use controller::{Action, Controller, LocalObservation, ManagedConf, WalRecei
 pub use election::{BlockReason, CoverageGap, Decision, decide};
 pub use member::{AdminState, Member, Role};
 pub use state::{
-    ApplyError, ClusterState, Command, Epoch, Phase, SyncMode, TimelineSwitch, Transition,
+    ApplyError, ClusterState, Command, Epoch, LEVEL, Phase, SyncMode, TimelineSwitch, Transition,
     TransitionKind, ZonePriority,
 };
 pub use sync::{SyncConfig, SyncState};

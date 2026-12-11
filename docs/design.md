@@ -396,7 +396,8 @@ macOS 注意：如果 PATH 中 Homebrew 的 GNU binutils（`ar`、`ranlib`）排
 
 | 模块 | 内容 |
 |---|---|
-| `store.rs` | 一个 redb 数据库同时存放 Raft 日志、vote、committed 和状态机（`ClusterState` + 最近快照）；每次写入都是一个 fsync 后才返回的事务；快照安装时状态与快照在同一事务中替换。首次打开时记录 node_id，之后用其他 id 打开会被拒绝，防止 pg_basebackup 复制出的数据目录与原节点共用 Raft 身份 |
+| `store.rs` | 一个 redb 数据库同时存放 Raft 日志、vote、committed 和状态机（`ClusterState` + 最近快照）；每次写入都是一个 fsync 后才返回的事务；快照安装时状态与快照在同一事务中替换。首次打开时记录 node_id，之后用其他 id 打开会被拒绝，防止 pg_basebackup 复制出的数据目录与原节点共用 Raft 身份；同时记录存储格式版本（第 10 节） |
+| `codec.rs` | 编码分层：openraft 自身的结构用 postcard，pg_synod 的类型（`Command`、`ClusterState`）以 JSON 嵌入其中，见第 10 节 |
 | `http.rs` | HTTP 健康端点：一个连接处理一个请求，只支持 GET 和 HEAD，见第 8 节 |
 | `metrics.rs` | `/metrics` 的 Prometheus 指标；嵌入方通过 `NodeConfig.extra_metrics`（`MetricsProbe`）追加自己的指标 |
 | `transport.rs` | `Transport`：明文或双向 TLS，统一构造服务端 TLS 配置和到成员的 `Endpoint` |
@@ -423,13 +424,52 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 - openraft 自带的存储一致性测试套件（`Suite::test_all`）跑在 redb 存储上；
 - 三节点集成测试走真实 gRPC：引导后制造日志并确认 leader 已清理日志，让新成员只能靠 FullSnapshot 追上；经 follower 加成员（转发）；follower 写入；确定性拒绝；停掉 leader 后重新选主并继续提交；旧 leader 从磁盘重启，状态仍在并追上缺失的写入；
 - 故障转移测试（不启动 PG，用 `set_local_status` 模拟数据库状态）：主库持续续租；心跳停止后发起故障转移、旧主库租约失效、上报后选主、新主库取得租约；提交位置由备库转发给持有租约的主库，更替期间不可用，新主库就任后由它回答；各角色的 HTTP 健康检查（含 `?lag=`、HEAD、错误请求、数据库状态消失）与 `/metrics`（leader 报告各成员心跳，嵌入方指标追加在后），以及故障转移中 `/primary` 跟随新主库；主库在次选 zone 时到期自动回切（未开启回切时不动）；Promoting 卡住时由新任期接替；宽松模式下降级与恢复；
+- 滚动升级测试（用 `NodeConfig.software_level` 模拟新旧版本）：逐个重启成员到新版本，集群级别不变；最后一个升级后 leader 提升级别；之后旧版本既不能重启也不能加入；
+- 存储格式测试：新文件写入格式版本，较新的格式和没有版本的旧文件被拒绝；
 - mTLS 测试（rcgen 现场生成 CA 与证书）：成员之间经 TLS 复制、转发与加成员；明文客户端、不带证书的客户端、其他 CA 签发证书的客户端均被拒绝；
 - pg_test 在 PG 内调用 `synod.bootstrap()` 组成单节点集群（控制器循环同时运行）。
 
-## 10. 路线
+## 10. 升级与兼容
+
+滚动升级要求新旧版本的成员能在同一个集群里共存：读得懂对方写的 Raft 日志、快照和消息，且旧版本永远不会遇到自己解不开的数据。
+
+**编码分层。** openraft 自身的结构（日志 ID、投票、成员关系、日志条目外框）用 postcard 编码，它们只随 openraft 版本变化，而 openraft 固定为 `=0.10.2`。pg_synod 自己的类型（`Command`、`ClusterState`）以 JSON 字节嵌入其中（`codec::json_bytes`），NodeService.Propose 转发的命令也是 JSON。JSON 带字段名：缺少的字段取默认值（读旧版本写的数据），多出的字段被忽略（读新版本写的数据）。
+
+**开发规则。**
+
+- 新增字段必须 `#[serde(default)]`（或在结构体上声明），旧数据才能读。
+- 不得改名、改类型，也不得删除没有默认值的字段。
+- 新增命令，或给已有数据赋予新含义，都要提升 `cluster::LEVEL`，并在 `Command::min_level()` 里给新命令标上新级别。这个 match 是穷举的，新增命令时编译器会强制作者做出决定。
+- `crates/cluster/tests/fixtures/level1/` 冻结了 level 1 的集群状态和每一种命令（`tests/compat.rs`）。以后每个版本都必须读得出，且含义不变。提升级别时为新级别增加一份 fixture，已发布级别的 fixture 不再重新生成。
+
+**存储格式。** `raft.redb` 记录格式版本（`store::STORAGE_FORMAT`，当前为 1）。较新的格式拒绝打开并说明原因，较旧的格式在打开时迁移；没有格式版本的文件来自版本化之前的开发版，会被拒绝，需要删除后重新入组。
+
+**协议版本。** 消息里的 protocol_version 描述的是消息帧格式；接收方接受从 `MIN_PROTOCOL_VERSION` 到 `PROTOCOL_VERSION` 的整个区间，所以将来提升协议版本的发行版仍能与上一版通信。功能上的差异不靠协议版本区分，而是由功能级别协商。
+
+**功能级别。** 每个成员记录自己的软件支持的级别（`Member.level`，入组时写入，升级重启后由成员自己用 `ReportLevel` 更新），集群记录当前级别（`ClusterState.level`）：
+
+- 全体成员都支持更高级别后，Raft leader 自动提交 `RaiseLevel`；
+- 需要更高级别的命令，在 leader 写入日志之前就被拒绝（状态机里也会再检查一遍），所以仍在旧版本上的成员永远不会读到解不开的条目；
+- 级别只升不降：提升之后，低版本的程序拒绝启动，也不能加入。所以在最后一个成员升级之前，都可以回退到旧版本。
+
+`synodctl status` 显示集群级别，升级进行中会列出已经在新版本上的成员；`synod.cluster_status()` 和 `synod.members()` 也带 level 列。
+
+**滚动升级步骤**（每个成员都需要重启 PG，因为扩展通过 shared_preload_libraries 加载）：
+
+1. 逐个升级备库和 witness：安装新版本，重启，等它重新流复制（`synodctl status` 健康）；
+2. `synod.switchover(...)` 把主库切到已升级的成员；
+3. 升级旧主库；
+4. 最后一个成员升级后，leader 自动提升集群级别。
+
+**尚未完成。**
+
+- 扩展 SQL 对象的升级脚本：新版本若增改了 SQL 函数，需要提供 `pg_synod--旧版本--新版本.sql`，并在升级后执行 `ALTER EXTENSION pg_synod UPDATE`。这套机制还没有建立，目前只有一个版本。
+- 发版检查：用上一个发行版的 tag 构建旧二进制，与新版本组成混合集群，跑一遍故障转移和切换。这一步要等有了第一个发行版之后才能进行。
+
+## 11. 路线
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切 |
-| 下一步 | VIP/回调、滚动升级 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商 |
+| 下一步 | 扩展 SQL 升级脚本与混合版本发版检查（完成滚动升级）、VIP/回调 |
 | 之后 | K8s Operator |

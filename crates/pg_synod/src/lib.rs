@@ -176,6 +176,10 @@ mod tests {
         Spi::run("SELECT synod.set_zone_priority(ARRAY['dc-1', 'dc-2'])").unwrap();
         let zone = Spi::get_one::<String>("SELECT zone FROM synod.members() WHERE id = 1");
         assert_eq!(zone.unwrap().as_deref(), Some("dc-1"));
+        let levels = Spi::get_one::<String>(
+            "SELECT format('%s/%s', c.level, m.level) FROM synod.cluster_status() c, synod.members() m",
+        );
+        assert_eq!(levels.unwrap().as_deref(), Some("1/1"));
         // synod.replication_conninfo is 'host=localhost' in the test cluster.
         let conninfo = Spi::get_one::<String>("SELECT synod.conninfo(dbname => 'app')");
         assert_eq!(

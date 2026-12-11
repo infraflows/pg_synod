@@ -41,7 +41,7 @@ message ProposeRequest {
   // The receiver rejects requests with an incompatible protocol version.
   uint32 protocol_version = 1;
   uint64 from_node_id = 2;
-  // postcard-encoded cluster::Command; protocol_version keeps both ends on the same encoding.
+  // JSON-encoded cluster::Command, readable across releases (see consensus::codec).
   bytes command = 3;
 }
 

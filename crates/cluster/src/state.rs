@@ -14,6 +14,25 @@ use crate::member::{AdminState, InvalidName, Member, Role, validate_name, valida
 use crate::sync::{SyncConfig, SyncState};
 use crate::types::{Lsn, NodeId, Term, TimelineId, WalPosition};
 
+/// The cluster feature level this build implements.
+///
+/// Rolling upgrades rely on it. Every member records the level its software supports, and the
+/// cluster runs at the level all of them support: the Raft leader raises it once the last
+/// member is upgraded. A command a release adds gets that release's level from
+/// [`Command::min_level`] and is refused until the cluster runs at it, so a member still on
+/// the older release never meets a log entry it cannot read. Once raised, the level never
+/// goes down: members on an older release can no longer start or join.
+///
+/// Raise it, and give new commands the new level, whenever a release adds a command or a new
+/// meaning to existing data. Added fields need no new level as long as older releases may
+/// ignore them; they must be `#[serde(default)]` so data from older releases still reads.
+pub const LEVEL: u32 = 1;
+
+/// The level of data written before levels existed, and of every cluster at first.
+pub(crate) fn first_level() -> u32 {
+    1
+}
+
 /// The current primary epoch (the most recently completed promotion).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Epoch {
@@ -129,6 +148,45 @@ pub enum Command {
         zone: String,
     },
     SetZonePriority(ZonePriority),
+    /// A member reports the feature level its software supports, after a restart on another
+    /// release.
+    ReportLevel {
+        id: NodeId,
+        level: u32,
+    },
+    /// Raises the cluster feature level once every member supports it; proposed by the Raft
+    /// leader.
+    RaiseLevel {
+        level: u32,
+    },
+}
+
+impl Command {
+    /// The cluster feature level a command needs. Every command of a release that raised
+    /// [`LEVEL`] gets the new level here; older ones keep theirs.
+    pub fn min_level(&self) -> u32 {
+        match self {
+            Command::Bootstrap { .. }
+            | Command::AddMember(_)
+            | Command::RemoveMember { .. }
+            | Command::SetRole { .. }
+            | Command::SetAdmin { .. }
+            | Command::SetWeight { .. }
+            | Command::BeginFailover { .. }
+            | Command::BeginSwitchover { .. }
+            | Command::ReportFrozen { .. }
+            | Command::Elect { .. }
+            | Command::Promoted { .. }
+            | Command::ConfirmSync { .. }
+            | Command::SetSyncMode { .. }
+            | Command::SetSyncDegraded { .. }
+            | Command::SetSetting { .. }
+            | Command::SetZone { .. }
+            | Command::SetZonePriority(_)
+            | Command::ReportLevel { .. }
+            | Command::RaiseLevel { .. } => 1,
+        }
+    }
 }
 
 /// What happens when the primary has no synchronous standby left.
@@ -199,6 +257,14 @@ pub enum ApplyError {
     InvalidZone(String),
     #[error("zone {0:?} is listed twice")]
     DuplicateZone(String),
+    #[error(
+        "the cluster runs at feature level {cluster}; this needs level {needed}, which it reaches once every member is upgraded"
+    )]
+    LevelTooLow { needed: u32, cluster: u32 },
+    #[error("software supporting feature level {level} cannot run in a cluster at level {cluster}")]
+    BelowClusterLevel { level: u32, cluster: u32 },
+    #[error("member {member} only supports feature level {supported}")]
+    MemberBelowLevel { member: NodeId, supported: u32 },
 }
 
 /// One timeline switch made by a promotion.
@@ -226,6 +292,10 @@ pub struct ClusterState {
     pub settings: BTreeMap<String, String>,
     /// Where the primary should run; see [`ZonePriority`].
     pub zone_priority: ZonePriority,
+    /// Cluster feature level; see [`LEVEL`]. 0 before bootstrap, and in data from before
+    /// levels existed: read it with [`ClusterState::level`].
+    #[serde(default)]
+    pub level: u32,
 }
 
 /// Zones in order of preference for the primary. Elections prefer a better zone among the
@@ -252,6 +322,17 @@ impl ZonePriority {
 impl ClusterState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The cluster feature level; see [`LEVEL`].
+    pub fn level(&self) -> u32 {
+        self.level.max(first_level())
+    }
+
+    /// The level every member supports, if above the cluster's: the leader raises it.
+    pub fn level_to_raise(&self) -> Option<u32> {
+        let supported = self.members.values().map(|m| m.level).min()?;
+        (self.cluster_id.is_some() && supported > self.level()).then_some(supported)
     }
 
     pub fn member_by_name(&self, name: &str) -> Option<&Member> {
@@ -317,6 +398,12 @@ impl ClusterState {
     }
 
     fn apply_in_place(&mut self, cmd: Command) -> Result<(), ApplyError> {
+        if self.cluster_id.is_some() && cmd.min_level() > self.level() {
+            return Err(ApplyError::LevelTooLow {
+                needed: cmd.min_level(),
+                cluster: self.level(),
+            });
+        }
         match cmd {
             Command::Bootstrap {
                 cluster_id,
@@ -331,6 +418,7 @@ impl ClusterState {
                     return Err(ApplyError::BootstrapNotVoter);
                 }
                 let id = member.id;
+                self.level = member.level.max(first_level());
                 self.members.insert(id, member);
                 self.epoch = Some(Epoch {
                     primary: id,
@@ -347,6 +435,12 @@ impl ClusterState {
             Command::AddMember(member) => {
                 self.require_stable()?;
                 validate_name(&member.name)?;
+                if member.level < self.level() {
+                    return Err(ApplyError::BelowClusterLevel {
+                        level: member.level,
+                        cluster: self.level(),
+                    });
+                }
                 if self.members.contains_key(&member.id) {
                     return Err(ApplyError::DuplicateId(member.id));
                 }
@@ -540,6 +634,28 @@ impl ClusterState {
                         self.settings.remove(&name);
                     }
                 }
+            }
+            Command::ReportLevel { id, level } => {
+                if level < self.level() {
+                    return Err(ApplyError::BelowClusterLevel {
+                        level,
+                        cluster: self.level(),
+                    });
+                }
+                self.member_mut(id)?.level = level;
+            }
+            Command::RaiseLevel { level } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                if let Some(m) = self.members.values().find(|m| m.level < level) {
+                    return Err(ApplyError::MemberBelowLevel {
+                        member: m.id,
+                        supported: m.level,
+                    });
+                }
+                // Never down; raising to the current level changes nothing.
+                self.level = self.level().max(level);
             }
             Command::SetZone { id, zone } => {
                 validate_zone(&zone).map_err(|_| ApplyError::InvalidZone(zone.clone()))?;
@@ -906,6 +1022,75 @@ pub(crate) mod tests {
             ClusterState::new().apply(set("work_mem", Some("1MB"))),
             Err(ApplyError::NotBootstrapped)
         );
+    }
+
+    #[test]
+    fn feature_level_rises_once_every_member_supports_it() {
+        let mut s = cluster(3);
+        assert_eq!(s.level(), LEVEL);
+        assert_eq!(s.level_to_raise(), None);
+        let next = LEVEL + 1;
+        // A rolling upgrade: members report the new level one by one.
+        s.apply(Command::ReportLevel {
+            id: NodeId(2),
+            level: next,
+        })
+        .unwrap();
+        assert_eq!(
+            s.apply(Command::RaiseLevel { level: next }),
+            Err(ApplyError::MemberBelowLevel {
+                member: NodeId(1),
+                supported: LEVEL
+            })
+        );
+        assert_eq!(s.level_to_raise(), None);
+        for id in [1, 3] {
+            s.apply(Command::ReportLevel {
+                id: NodeId(id),
+                level: next,
+            })
+            .unwrap();
+        }
+        assert_eq!(s.level_to_raise(), Some(next));
+        s.apply(Command::RaiseLevel { level: next }).unwrap();
+        assert_eq!(s.level(), next);
+
+        // Older software can no longer join or come back.
+        let old = Member {
+            level: LEVEL,
+            ..member(4)
+        };
+        assert_eq!(
+            s.apply(Command::AddMember(old)),
+            Err(ApplyError::BelowClusterLevel {
+                level: LEVEL,
+                cluster: next
+            })
+        );
+        assert!(
+            s.apply(Command::ReportLevel {
+                id: NodeId(2),
+                level: LEVEL
+            })
+            .is_err()
+        );
+        // Never down.
+        s.apply(Command::RaiseLevel { level: LEVEL }).unwrap();
+        assert_eq!(s.level(), next);
+    }
+
+    #[test]
+    fn data_from_before_levels_runs_at_the_first_level() {
+        let s = cluster(1);
+        let mut json: serde_json::Value = serde_json::to_value(&s).unwrap();
+        json.as_object_mut().unwrap().remove("level");
+        json["members"]["1"]
+            .as_object_mut()
+            .unwrap()
+            .remove("level");
+        let old: ClusterState = serde_json::from_value(json).unwrap();
+        assert_eq!(old.level(), 1);
+        assert_eq!(old.members[&NodeId(1)].level, 1);
     }
 
     #[test]

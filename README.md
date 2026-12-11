@@ -7,6 +7,7 @@ PostgreSQL 内置高可用集群扩展，用 Rust 实现。目标与 MySQL Group
 - 故障转移：冻结 → 收集 → 选主 → 提升，保证 RPO = 0；可选宽松模式，无备库时降级为异步
 - 接入：Patroni 同名的 HTTP 健康端点供 HAProxy 使用，`/metrics` 提供 Prometheus 指标；`synodctl conninfo` 生成多主机 libpq 连接串
 - 运维：集群级 GUC 下发（各节点用 PG 自己校验后写入）；多机房 zone 优先级与自动回切
+- 升级：日志与状态以可演进的编码存储，功能级别在全员升级后自动提升，支持滚动升级
 - 自动重新入组：分叉时 pg_rewind，WAL 已回收或 rewind 失败时安全地重新 clone
 - 成员间双向 TLS；备库读一致性（BEFORE、读己之写）；PG17+ 逻辑复制槽故障转移；按同步备库回放延迟流控
 
