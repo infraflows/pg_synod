@@ -15,11 +15,12 @@ PostgreSQL 内置高可用集群扩展，用 Rust 实现。目标与 MySQL Group
 
 ## 开发
 
-依赖：Rust 1.96（见 `rust-toolchain.toml`）、buf、`cargo-pgrx 0.19.5`（`cargo install --locked cargo-pgrx --version 0.19.5`，再 `cargo pgrx init --pg18 download`）。
+依赖：Rust 1.96（见 `rust-toolchain.toml`）、buf、`cargo-pgrx 0.19.5`（`cargo install --locked cargo-pgrx --version 0.19.5`，再 `cargo pgrx init --pg18 download`；跑 `make matrix` 还要初始化 pg15、pg16、pg17）。CI 见 `.github/workflows/ci.yml`。
 
 ```bash
 make check   # buf lint + clippy + 全部测试（含 pg_synod 的 pg_test）+ extension-check
 make pgtest  # 只跑 pg_synod 的 pg_test，默认 PG18，可用 PG=pg15 指定版本
+make matrix  # 在 PG15、16、17、18 上依次跑 clippy、pg_test 和 extension-check
 make proto   # 修改 proto/ 后重新生成 crates/protocol
 make schema-freeze    # 升版本或改扩展 SQL 后冻结当前版本的 SQL
 make extension-check  # 扩展 SQL 与冻结副本一致，旧版本经升级脚本得到与全新安装相同的结果

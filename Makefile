@@ -1,8 +1,11 @@
-.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check check
+.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check pg-check matrix check
 
 # PostgreSQL major version used by the pg_synod targets; must be initialized with
 # `cargo pgrx init`. Supported: pg15 pg16 pg17 pg18.
 PG ?= pg18
+
+# Every supported PostgreSQL major version, for `make matrix`.
+PGS ?= pg15 pg16 pg17 pg18
 
 # Regenerate crates/protocol from proto/ (buf remote plugins, needs network).
 proto:
@@ -40,6 +43,16 @@ schema-freeze:
 # to it exactly like a fresh install.
 extension-check:
 	scripts/extension-check.sh $(PG_CONFIG)
+
+# The pg_synod checks on $(PG): lint, tests inside PostgreSQL and the extension SQL check.
+pg-check:
+	cargo clippy -p pg_synod --all-targets --no-default-features --features $(PG),pg_test -- -D warnings
+	cd crates/pg_synod && cargo pgrx test $(PG)
+	scripts/extension-check.sh $(PG_CONFIG)
+
+# pg-check on every supported version; each must be initialized with `cargo pgrx init`.
+matrix:
+	@for pg in $(PGS); do echo "== $$pg"; $(MAKE) --no-print-directory pg-check PG=$$pg || exit 1; done
 
 # Full local gate.
 check: proto-lint lint test pgtest extension-check

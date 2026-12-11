@@ -1,0 +1,73 @@
+# Continuous integration: the Rust crates on their own, and the pg_synod extension on every
+# supported PostgreSQL major version (see `make matrix` for the same locally).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Must match the pgrx version in Cargo.toml.
+  PGRX_VERSION: 0.19.5
+
+jobs:
+  rust:
+    name: Rust crates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+      # Installs the toolchain and components from rust-toolchain.toml.
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: make proto-lint
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --exclude pg_synod -- -D warnings
+      - run: make test
+
+  postgres:
+    name: PostgreSQL ${{ matrix.pg }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies of PostgreSQL and pgrx
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bison flex libreadline-dev zlib1g-dev \
+            libssl-dev libxml2-dev libxslt1-dev libicu-dev pkg-config clang libclang-dev
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: pg${{ matrix.pg }}
+      - name: cargo-pgrx
+        run: |
+          if ! cargo pgrx --version 2>/dev/null | grep -q " $PGRX_VERSION$"; then
+            cargo install --locked cargo-pgrx --version "$PGRX_VERSION"
+          fi
+      # pgrx builds PostgreSQL from source; keep it between runs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.pgrx
+          key: pgrx-${{ env.PGRX_VERSION }}-pg${{ matrix.pg }}-${{ runner.os }}
+      - name: PostgreSQL ${{ matrix.pg }}
+        run: |
+          if ! grep -q "^pg${{ matrix.pg }} = " ~/.pgrx/config.toml 2>/dev/null; then
+            cargo pgrx init --pg${{ matrix.pg }} download
+          fi
+      - name: Lint, tests and extension check
+        run: make pg-check PG=pg${{ matrix.pg }}

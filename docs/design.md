@@ -409,7 +409,13 @@ VIP 有两种做法：
 ```bash
 make pgtest           # 在 pgrx 启动的临时 PG18 中运行 #[pg_test]
 make pgtest PG=pg15   # 指定其他已初始化的版本
+make pg-check PG=pg17 # 某个版本上的 clippy、pg_test 与 extension-check
+make matrix           # pg-check 依次跑 PG15、16、17、18（需先 cargo pgrx init 这四个版本）
 ```
+
+**CI 与版本矩阵。** `.github/workflows/ci.yml` 有两个 job：`rust`（buf lint、rustfmt、workspace 的 clippy 和测试）和 `postgres`（PG15 到 18 各一个，执行 `make pg-check`）。pgrx 编译的 PG 用 actions/cache 缓存。仓库目前还没有远程，工作流还没有在 GitHub 上实际运行过，本机也没有 Docker，所以 Linux 上的构建尚未验证；这四个版本的矩阵已在 macOS 上本地跑通（`make matrix`）。
+
+版本相关的功能也在真实集群上分别验证过：PG17 上逻辑槽故障转移的完整流程（同步、持久化、故障转移后保留、旧主库重新入组后清理残留槽并重新同步）与 PG18 一致；PG16 上开启 `synod.failover_slots` 只给出警告，不写入它不认识的设置，故障转移和 rewind 后重新入组正常。
 
 macOS 注意：如果 PATH 中 Homebrew 的 GNU binutils（`ar`、`ranlib`）排在 `/usr/bin` 之前，`cargo pgrx init` 编译 PG 时会在链接阶段报 "64-bit mach-o not 8-byte aligned"，需要在执行 init 时把 binutils 移出 PATH。本机没有 ICU 时需加 `--configure-flag=--without-icu`。
 
