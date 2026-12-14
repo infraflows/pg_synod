@@ -211,7 +211,7 @@ bin/
 
 **部署要求。**
 
-- `postgresql.conf` 包含 `include_if_exists = 'pg_synod/managed.conf'`；`primary_conninfo`、`primary_slot_name`、`synchronous_standby_names` 不能在其他地方设置（`pg_basebackup -R` 会写入 `postgresql.auto.conf`，不要用 `-R`）。
+- `postgresql.conf` 包含 `include_if_exists = 'pg_synod/managed.conf'`（文件内容的样例见仓库的 `conf/`）；`primary_conninfo`、`primary_slot_name`、`synchronous_standby_names` 不能在其他地方设置（`pg_basebackup -R` 会写入 `postgresql.auto.conf`，不要用 `-R`）。
 - 开启 data checksums 或 `wal_log_hints`（pg_rewind 需要；PG18 默认开启 checksums）。
 - systemd：`ExecStartPre=synod preflight -D $PGDATA`（pg_rewind、pg_basebackup 不在 PATH 中时加 `--pg-rewind`、`--pg-basebackup`），`Restart=always`。降级、rewind 和重建都通过“关机 → 由 systemd 拉起”完成。
 

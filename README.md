@@ -36,6 +36,7 @@ make extension-check  # 扩展 SQL 与冻结副本一致，旧版本经升级脚
 | `crates/consensus` | Raft 节点：openraft + redb + tonic，复制集群状态 |
 | `crates/protocol` | 生成的 prost/tonic 代码，以及与 cluster 类型的转换 |
 | `crates/pg_synod` | pgrx 扩展：设置、共享内存、后台进程（运行 Raft 节点）、SQL API |
+| `conf` | pg_synod 写出的 `managed.conf` 样例（主库、备库），由测试保证与代码一致 |
 | `contrib` | 回调示例（VIP）与 keepalived 配置 |
 | `scripts` | `extension-check.sh`：扩展 SQL 的版本与升级检查 |
 | `bin/synod` | 命令行工具：`preflight`（pg_rewind、重新 clone）、`clone`（创建新成员）、`status`（集群状态与健康检查）、`conninfo`（多主机连接串）、`witness`（仲裁节点） |
