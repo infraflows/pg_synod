@@ -201,8 +201,20 @@ pub fn emit_term_marker(term: Term) -> bool {
     .is_some()
 }
 
-/// Makes the `synod_` physical slots exactly `wanted`: creates missing ones and drops the
-/// others unless a standby is using them.
+/// How long a `synod_` physical slot that no member wants is kept while unused. `synodctl clone`
+/// creates the slot of a member it copies before that member joins, so that the primary keeps
+/// the WAL the copy needs; a member that was removed, or a demoted primary's slots, also wait
+/// this long.
+const UNWANTED_SLOT_GRACE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+thread_local! {
+    /// When each unused, unwanted `synod_` slot was first seen; see [`UNWANTED_SLOT_GRACE`].
+    static UNWANTED_SINCE: std::cell::RefCell<BTreeMap<String, std::time::Instant>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// Makes the `synod_` physical slots `wanted`: creates missing ones and drops the others once
+/// they have been unused for [`UNWANTED_SLOT_GRACE`] (at once if they lost their WAL).
 pub fn reconcile_slots(wanted: &BTreeSet<String>) {
     let wanted = wanted.clone();
     guarded("reconciling replication slots", move || {
@@ -246,12 +258,36 @@ pub fn reconcile_slots(wanted: &BTreeSet<String>) {
                 "SELECT slot_name::text FROM pg_create_physical_replication_slot('{name}', true)"
             ));
         }
-        for (name, _) in existing
+        let now = std::time::Instant::now();
+        let unused: BTreeMap<&String, bool> = existing
             .iter()
-            .filter(|(n, (active, _))| !wanted.contains(*n) && !*active)
-        {
+            .filter(|(name, (active, _))| !wanted.contains(*name) && !*active)
+            .map(|(name, (_, lost))| (name, *lost))
+            .collect();
+        let expired: Vec<String> = UNWANTED_SINCE.with(|since| {
+            let mut since = since.borrow_mut();
+            since.retain(|name, _| unused.contains_key(name));
+            unused
+                .iter()
+                .filter(|(name, lost)| {
+                    let first_seen = *since.entry((**name).clone()).or_insert_with(|| {
+                        if !**lost {
+                            log!(
+                                "pg_synod: replication slot {name} belongs to no member; keeping it for {} minutes in case its member is joining",
+                                UNWANTED_SLOT_GRACE.as_secs() / 60
+                            );
+                        }
+                        now
+                    });
+                    **lost || now.duration_since(first_seen) >= UNWANTED_SLOT_GRACE
+                })
+                .map(|(name, _)| (*name).clone())
+                .collect()
+        });
+        for name in expired {
             log!("pg_synod: dropping replication slot {name}");
             select_one::<String>(&format!("SELECT pg_drop_replication_slot('{name}')::text"));
+            UNWANTED_SINCE.with(|since| since.borrow_mut().remove(&name));
         }
     });
 }

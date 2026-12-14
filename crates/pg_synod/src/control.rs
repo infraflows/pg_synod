@@ -21,6 +21,8 @@ const PROPOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const SQL_VERSION_CHECK: Duration = Duration::from_secs(60);
 /// How long managed.conf may be written yet not in effect before the worker explains why.
 const CONF_EFFECT_GRACE: Duration = Duration::from_secs(5);
+/// How often a standby looks for leftover replication slots.
+const SLOT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct ControlLoop {
     controller: Controller,
@@ -37,6 +39,8 @@ pub struct ControlLoop {
     flow: cluster::flow::FlowControl,
     /// When the wal_receiver was last seen streaming, or this node not in recovery.
     streamed_at: Instant,
+    /// When this node last looked for leftover slots as a standby.
+    slot_sweep_at: Instant,
     /// Whether this server accepts each cluster setting value checked so far.
     setting_checks: BTreeMap<(String, String), bool>,
     /// When the extension's SQL version was last compared with this library's.
@@ -60,6 +64,7 @@ impl ControlLoop {
             last_problem: None,
             flow: cluster::flow::FlowControl::default(),
             streamed_at: Instant::now(),
+            slot_sweep_at: Instant::now(),
             setting_checks: BTreeMap::new(),
             sql_version_checked: None,
             sql_version_reported: None,
@@ -172,6 +177,15 @@ impl ControlLoop {
         let writes_conf = actions
             .iter()
             .any(|a| matches!(a, Action::WriteManagedConf(_)));
+        // Standbys keep no member slots; a demoted primary's, or one a clone made on this
+        // standby, goes after the grace period. Promotion reconciles slots itself.
+        let reconciles = actions
+            .iter()
+            .any(|a| matches!(a, Action::ReconcileSlots(_)));
+        if obs.in_recovery && !reconciles && self.slot_sweep_at.elapsed() >= SLOT_SWEEP_INTERVAL {
+            self.slot_sweep_at = Instant::now();
+            spi::reconcile_slots(&Default::default());
+        }
         for action in actions {
             self.execute(runtime, node, action);
             if self.stopping {

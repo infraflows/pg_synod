@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::NodeId;
 
-/// Maximum member name length. Slot names are `synod_<name>` and must fit in PostgreSQL's
-/// NAMEDATALEN (64).
+/// Maximum member name length. Names are also application_name and appear in
+/// synchronous_standby_names, so they stay well within PostgreSQL's NAMEDATALEN (64).
 pub const MAX_NAME_LEN: usize = 50;
 
 /// Member role.

@@ -436,7 +436,7 @@ impl Controller {
         let sync_slots = self.failover_slots.as_deref().filter(|_| is_candidate(me));
         let desired = ManagedConf {
             primary_conninfo: Some(render::primary_conninfo(primary, &me.name, sync_slots)),
-            primary_slot_name: Some(render::slot_name(&me.name)),
+            primary_slot_name: Some(render::slot_name(me.id)),
             synchronous_standby_names: String::new(),
             sync_replication_slots: sync_slots.map(|_| true),
             hot_standby_feedback: sync_slots.map(|_| true),
@@ -513,7 +513,7 @@ impl Controller {
             .members
             .values()
             .filter(|m| m.id != self.me && m.role.has_data())
-            .map(|m| render::slot_name(&m.name))
+            .map(|m| render::slot_name(m.id))
             .collect()
     }
 }
@@ -631,7 +631,8 @@ mod tests {
             primary_conninfo: Some(format!(
                 "host=10.0.0.1 port=5432 user=replicator application_name='{name}'"
             )),
-            primary_slot_name: Some(format!("synod_{name}")),
+            // Test members are named pg<id>.
+            primary_slot_name: Some(format!("synod_pg_{}", name.trim_start_matches("pg"))),
             synchronous_standby_names: String::new(),
             ..ManagedConf::default()
         }
@@ -677,12 +678,12 @@ mod tests {
         };
         assert_eq!(
             slots(&s, &["pg2", "pg3", "pg4"]),
-            "synod_pg2,synod_pg3,synod_pg4"
+            "synod_pg_2,synod_pg_3,synod_pg_4"
         );
         // One connected standby meets ANY 1: a lost one does not hold consumers back.
-        assert_eq!(slots(&s, &["pg3"]), "synod_pg3");
+        assert_eq!(slots(&s, &["pg3"]), "synod_pg_3");
         // None connected: commits wait for the quorum, and so do consumers.
-        assert_eq!(slots(&s, &[]), "synod_pg2,synod_pg3,synod_pg4");
+        assert_eq!(slots(&s, &[]), "synod_pg_2,synod_pg_3,synod_pg_4");
         // Learners are not in the quorum.
         s.apply(Command::SetRole {
             id: NodeId(4),
@@ -691,7 +692,7 @@ mod tests {
         .unwrap();
         let version = s.sync.as_ref().unwrap().current.version;
         s.apply(Command::ConfirmSync { version }).unwrap();
-        assert_eq!(slots(&s, &["pg2", "pg4"]), "synod_pg2");
+        assert_eq!(slots(&s, &["pg2", "pg4"]), "synod_pg_2");
         // Off: the setting is not managed at all.
         let mut off = Controller::new(NodeId(1));
         let obs = primary_obs(&s, 10);
@@ -732,7 +733,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             conf.synchronized_standby_slots.as_deref(),
-            Some("synod_pg1")
+            Some("synod_pg_1")
         );
     }
 
@@ -926,7 +927,7 @@ mod tests {
         let conf = single_write(c.plan(&s, &obs));
         assert_eq!(conf.synchronous_standby_names, r#"ANY 1 ("pg2", "pg3")"#);
 
-        let slots: BTreeSet<String> = ["synod_pg2".into(), "synod_pg3".into()].into();
+        let slots: BTreeSet<String> = ["synod_pg_2".into(), "synod_pg_3".into()].into();
         assert_eq!(
             c.plan(&s, &primary_obs(&s, 10)),
             vec![Action::ReconcileSlots(slots)]
@@ -995,7 +996,7 @@ mod tests {
     fn managed_conf_file_parses_back() {
         let conf = ManagedConf {
             primary_conninfo: Some("host=x password='it''s' application_name='pg2'".into()),
-            primary_slot_name: Some("synod_pg2".into()),
+            primary_slot_name: Some("synod_pg_2".into()),
             synchronous_standby_names: r#"ANY 1 ("pg1", "pg3")"#.into(),
             ..ManagedConf::default()
         };
@@ -1003,7 +1004,7 @@ mod tests {
         let slots = ManagedConf {
             sync_replication_slots: Some(true),
             hot_standby_feedback: Some(false),
-            synchronized_standby_slots: Some("synod_pg2,synod_pg3".into()),
+            synchronized_standby_slots: Some("synod_pg_2,synod_pg_3".into()),
             ..ManagedConf::default()
         };
         assert_eq!(ManagedConf::parse_file(&slots.render_file()), Some(slots));
@@ -1108,7 +1109,7 @@ mod tests {
             "wait for replay"
         );
         obs.replay_lsn = Lsn(100);
-        let slots: BTreeSet<String> = ["synod_pg1".into(), "synod_pg3".into()].into();
+        let slots: BTreeSet<String> = ["synod_pg_1".into(), "synod_pg_3".into()].into();
         assert_eq!(
             c.plan(&s, &obs),
             vec![Action::ReconcileSlots(slots), Action::Promote]
@@ -1141,7 +1142,7 @@ mod tests {
             conf.render_file(),
             "# Managed by pg_synod. Do not edit.\n\
              primary_conninfo = 'host=10.0.0.1 port=5432 user=replicator application_name=''pg2'''\n\
-             primary_slot_name = 'synod_pg2'\n\
+             primary_slot_name = 'synod_pg_2'\n\
              synchronous_standby_names = ''\n"
         );
     }

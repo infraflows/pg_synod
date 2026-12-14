@@ -18,7 +18,7 @@ if [ "$PG_MAJOR" -lt 17 ]; then
     exit 0
 fi
 
-expect_eq "the primary holds logical walsenders for pg2" "$(q 1 "SHOW synchronized_standby_slots")" synod_pg2
+expect_eq "the primary holds logical walsenders for pg2" "$(q 1 "SHOW synchronized_standby_slots")" synod_pg_2
 expect_eq "pg2 synchronizes slots" "$(q 2 "SHOW sync_replication_slots") $(q 2 "SHOW hot_standby_feedback")" "on on"
 q 1 "SELECT pg_create_logical_replication_slot('app', 'test_decoding', false, false, true)" >/dev/null
 consume() { q "$1" "SELECT count(*) FROM pg_logical_slot_get_changes('app', NULL, NULL)" >/dev/null; }

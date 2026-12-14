@@ -10,15 +10,23 @@
 //!   `postgresql.auto.conf`, which PostgreSQL reads last;
 //! - `standby.signal` is created.
 //!
+//! pg_basebackup creates the member's replication slot (`synod_pg_<id>`) on the source before
+//! it copies anything, so the source keeps every WAL segment the copy needs until the member
+//! streams; the primary adopts the slot when the member joins and meanwhile keeps it for an
+//! hour. A slot of that name that exists already, when a member is copied again, is used as
+//! it is. Copying from the primary is best: a slot on a standby protects that standby's WAL,
+//! not the primary's, which the member streams from.
+//!
 //! The server is not started: start it, then run `SELECT synod.join()` to join the cluster.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
+use cluster::NodeId;
 use cluster::member::validate_name;
-use cluster::render::quote_guc_string;
+use cluster::render::{quote_guc_string, slot_name};
 
 /// Files under `pg_synod/` that belong to the member they were copied from.
 const SOURCE_FILES: [&str; 4] = ["raft.redb", "member", "needs_rewind", "managed.conf"];
@@ -61,16 +69,10 @@ pub fn run(options: &Options) -> Result<Report, String> {
         return Err(format!("{} exists and is not empty", pgdata.display()));
     }
 
-    let status = Command::new(&options.pg_basebackup)
-        .arg("--pgdata")
-        .arg(pgdata)
-        .arg("--dbname")
-        .arg(&options.source)
-        .args(["--wal-method=stream", "--checkpoint=fast"])
-        .status()
-        .map_err(|e| format!("running {}: {e}", options.pg_basebackup.display()))?;
-    if !status.success() {
-        return Err(format!("pg_basebackup failed with {status}"));
+    let slot = slot_name(NodeId(options.node_id));
+    match basebackup(options, &slot, true) {
+        Err(e) if e.contains("already exists") => basebackup(options, &slot, false)?,
+        result => result?,
     }
 
     for name in SOURCE_FILES {
@@ -89,6 +91,37 @@ pub fn run(options: &Options) -> Result<Report, String> {
     Ok(Report {
         warnings: check_copied_config(pgdata),
     })
+}
+
+/// Runs pg_basebackup streaming WAL through `slot`, which it creates first when `create`.
+/// Its error output is passed on; on failure it is also part of the error.
+fn basebackup(options: &Options, slot: &str, create: bool) -> Result<(), String> {
+    let mut command = Command::new(&options.pg_basebackup);
+    command
+        .arg("--pgdata")
+        .arg(&options.pgdata)
+        .arg("--dbname")
+        .arg(&options.source)
+        .args(["--wal-method=stream", "--checkpoint=fast"])
+        .arg(format!("--slot={slot}"));
+    if create {
+        command.arg("--create-slot");
+    }
+    let output = command
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("running {}: {e}", options.pg_basebackup.display()))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    eprint!("{stderr}");
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "pg_basebackup failed with {}: {}",
+            output.status,
+            stderr.trim()
+        ))
+    }
 }
 
 /// The settings to write for this node, validated.
@@ -261,6 +294,7 @@ mod tests {
             "{args}"
         );
         assert!(args.contains("--wal-method=stream"), "{args}");
+        assert!(args.contains("--slot=synod_pg_2\n--create-slot"), "{args}");
 
         let pgdata = &opts.pgdata;
         for f in SOURCE_FILES {
@@ -338,6 +372,30 @@ mod tests {
         fs::create_dir_all(&opts.pgdata).unwrap();
         fs::write(opts.pgdata.join("PG_VERSION"), "18").unwrap();
         assert!(run(&opts).unwrap_err().contains("not empty"));
+    }
+
+    #[test]
+    fn uses_the_members_slot_when_it_exists_already() {
+        let root = tempfile::tempdir().unwrap();
+        let real = fake_basebackup(root.path(), 0);
+        let script = root.path().join("pg_basebackup_existing");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh
+for a in \"$@\"; do [ \"$a\" = --create-slot ] && \
+                 {{ echo 'pg_basebackup: error: replication slot \"synod_pg_2\" already exists' >&2; exit 1; }}; done\n\
+                 exec {} \"$@\"\n",
+                real.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let opts = options(root.path(), script);
+        run(&opts).unwrap();
+        let args = fs::read_to_string(root.path().join("args")).unwrap();
+        assert!(args.contains("--slot=synod_pg_2"), "{args}");
+        assert!(!args.contains("--create-slot"), "{args}");
     }
 
     #[test]

@@ -15,7 +15,7 @@ hold 2
 stop_pg 2
 q 1 "CREATE TABLE big AS SELECT g, repeat('x', 100) AS pad FROM generate_series(1, 600000) g" >/dev/null
 for i in 1 2 3; do q 1 "SELECT pg_switch_wal()" >/dev/null; q 1 "CHECKPOINT" >/dev/null; done
-waitfor "the primary replaces the lost slot" 30 'grep -q "replication slot synod_pg2 lost its WAL" "$WORK/n1.log"'
+waitfor "the primary replaces the lost slot" 30 'grep -q "replication slot synod_pg_2 lost its WAL" "$WORK/n1.log"'
 
 say "pg2 comes back"
 release 2

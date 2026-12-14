@@ -45,9 +45,9 @@ pub fn unquote_guc_string(quoted: &str) -> Option<String> {
     Some(out)
 }
 
-/// Name of the physical replication slot for a member.
-pub fn slot_name(member_name: &str) -> String {
-    format!("synod_{member_name}")
+/// Name of the physical replication slot for a member: by id, so that it survives a rename.
+pub fn slot_name(id: NodeId) -> String {
+    format!("synod_pg_{}", id.0)
 }
 
 /// primary_conninfo for this node replicating from `primary`. application_name is this node's
@@ -74,7 +74,7 @@ pub fn slot_list(ids: &BTreeSet<NodeId>, members: &BTreeMap<NodeId, Member>) -> 
     let slots: Vec<String> = ids
         .iter()
         .filter_map(|id| members.get(id))
-        .map(|m| slot_name(&m.name))
+        .map(|m| slot_name(m.id))
         .collect();
     slots.join(",")
 }

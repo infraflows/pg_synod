@@ -184,7 +184,7 @@ bin/
 - proto 放在仓库根目录，用 buf 生成代码到 `crates/protocol/src`，生成文件不手改；改 proto 后执行 `make proto`。
 - 命令行工具放在根目录 `bin/` 下，各自声明 `[[bin]]`。
 - 文档中的进程统一写作 **pg_synod 进程**、**wal_sender**、**wal_receiver**。
-- 成员名限定为 `[a-z][a-z0-9_]{0,49}`，同时用作 `application_name` 和复制槽后缀（`synod_<name>`），无需转义。
+- 成员名限定为 `[a-z][a-z0-9_]{0,49}`，同时用作 `application_name` 和 `synchronous_standby_names` 中的名字，无需转义。复制槽按节点 ID 命名为 `synod_pg_<id>`，成员改名不影响它。
 - 代码注释（含 proto 与 Cargo.toml）、日志和错误信息一律用英文；docs/ 下的设计文档用中文。
 
 ## 8. pg_synod 扩展（`crates/pg_synod`）
@@ -226,7 +226,7 @@ preflight 用 pg_basebackup 把主库数据复制到数据目录内部的 `pg_sy
 
 实测（三个 PG18 数据节点 + witness，主库 `max_slot_wal_keep_size = 32MB`）：停掉 pg2，主库写入约 100 MB WAL 后 pg2 的槽失效，主库自动重建槽。pg2 重启后报 “requested WAL segment … has already been removed”，约 10 s（`reclone_after = 10s`）后请求重建并关机。preflight 重新 clone 后，pg2 立即恢复流复制，数据行数与主库一致，节点身份不变，集群健康。
 
-**`synodctl clone`。** 从任意现有成员（主库或备库）创建新成员的数据目录：
+**`synodctl clone`。** 从现有成员创建新成员的数据目录，最好从主库复制（原因见下文的复制槽）：
 
 ```bash
 synodctl clone -D /data/pg2 --source "host=10.0.0.1 port=5432 user=replicator" \
@@ -237,6 +237,10 @@ psql -c "SELECT synod.join()"
 ```
 
 它用 `pg_basebackup --wal-method=stream`（不加 `-R`）复制数据，然后：删除源节点的 `raft.redb`、入组标记、rewind 标记和 managed.conf；从 `postgresql.auto.conf` 中去掉受管设置和源节点的 `synod.*` 设置，写入本节点的设置和 `--set` 指定的覆盖项（auto.conf 最后被读取，优先级最高）；创建 `standby.signal`；检查 `postgresql.conf` 是否 include 了 managed.conf、是否预加载了 pg_synod。不启动服务器：节点运行起来后才能加入集群。
+
+复制槽：pg_basebackup 带 `--create-slot --slot=synod_pg_<id>`，在复制任何数据之前先在源上建好新成员自己的槽，从备份开始的位置起保留 WAL，直到新成员流复制追上。新成员入组后主库直接沿用这个槽。以前槽要等入组时才由主库按当时的位置创建，从备份结束到入组之间的 WAL 没有保护；这期间若有 checkpoint（例如另一个成员克隆时的 fast checkpoint）回收了这些段，新成员会一直报 “requested WAL segment … has already been removed”。同名的槽已经存在时（重新克隆一个已有成员）直接使用它。从备库复制时槽建在那个备库上，只能保护备库的 WAL，而新成员是从主库流复制的，所以中间那段仍可能缺失，只能靠 `wal_keep_size` 或自动重新 clone 补救。
+
+为了不误删这种还没有成员认领的槽，主库删除不属于任何成员的 `synod_` 槽之前会等它闲置满 1 小时（第一次发现时记一条日志），失效的槽（WAL 已丢失）立即删除。被移除成员的槽、旧主库降级后留下的槽同样按这个规则处理；备库每分钟检查一次，清理留在本机的这类槽。
 
 **`synodctl status`。** 显示某个成员看到的集群状态并给出健康结论：
 

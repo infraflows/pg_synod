@@ -3,6 +3,12 @@
 source "$(dirname "$0")/lib.sh"
 
 init_primary 1
+# The clone leaves its slot on pg1 with WAL reserved, before the member starts and joins.
+before_start() {
+    [ "$1" = 1 ] && return
+    expect_eq "pg1 keeps WAL for the copy of pg$1" \
+        "$(q 1 "SELECT restart_lsn IS NOT NULL FROM pg_replication_slots WHERE slot_name = 'synod_pg_$1'")" t
+}
 add_member 2
 add_member 3
 start_witness
