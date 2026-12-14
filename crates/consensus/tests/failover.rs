@@ -478,6 +478,44 @@ async fn maintenance_mode_pauses_automatic_failover() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standby_cluster_reads_wait_for_what_its_leader_received() {
+    let root = TempDir::new().unwrap();
+    let n1 = SynodNode::start(config(1, root.path(), Duration::from_secs(30)))
+        .await
+        .unwrap();
+    let n2 = SynodNode::start(config(2, root.path(), Duration::from_secs(30)))
+        .await
+        .unwrap();
+    let member = |node: &SynodNode, id: u64| {
+        Member::new(
+            id,
+            format!("pg{id}"),
+            node.local_addr().to_string(),
+            format!("host=pg{id}"),
+        )
+    };
+    let upstream = cluster::Upstream {
+        conninfo: "host=upstream".into(),
+        slot: None,
+    };
+    n1.bootstrap_standby("dr".into(), member(&n1, 1), TimelineId(1), upstream)
+        .await
+        .unwrap();
+    n1.add_member(member(&n2, 2)).await.unwrap();
+    // The standby leader is in recovery and holds no lease; what it received is the cluster's.
+    n1.set_local_status(Some(status(true, 500)));
+    n2.set_local_status(Some(status(true, 400)));
+    assert_eq!(commit_position(&n1, false).await.unwrap(), 500);
+    assert_eq!(
+        commit_position(&n2, false).await.unwrap(),
+        500,
+        "forwarded to the standby leader"
+    );
+    n1.shutdown().await.unwrap();
+    n2.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stuck_promotion_is_superseded_by_a_new_term() {
     let root = TempDir::new().unwrap();
     let nodes = three_nodes(root.path(), Duration::from_millis(800)).await;

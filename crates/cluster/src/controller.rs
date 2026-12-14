@@ -179,6 +179,8 @@ pub struct LocalObservation {
     /// between it and `position` is the incomplete tail of a record that will never arrive,
     /// as when the primary died mid-record.
     pub replay_stalled: bool,
+    /// restart_lsn of the local physical slots kept for external consumers, by slot name.
+    pub slot_positions: BTreeMap<String, Lsn>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +195,8 @@ pub enum Action {
     ReconcileSlots(BTreeSet<String>),
     /// Drop these logical replication slots.
     DropLogicalSlots(BTreeSet<String>),
+    /// Move these physical slots forward to the given positions (never past replay).
+    AdvanceSlots(BTreeMap<String, Lsn>),
     /// Terminate all client sessions and refuse new connections.
     Fence,
     /// Shut down the postmaster. Safe boot makes it come back as a standby.
@@ -477,6 +481,22 @@ impl Controller {
         }
 
         let mut actions = vec![Action::ReconcileSlots(self.peer_slots(state))];
+        // The external consumers' progress, for the standbys' copies of their slots.
+        let moved: BTreeMap<String, Lsn> = state
+            .external_slots
+            .iter()
+            .filter_map(|(name, reported)| {
+                let here = *obs.slot_positions.get(&render::external_slot_name(name))?;
+                let behind = reported.is_none_or(|r| here.0 >= r.0 + EXTERNAL_SLOT_REPORT_STEP);
+                behind.then(|| (name.clone(), here))
+            })
+            .collect();
+        if !moved.is_empty() {
+            actions.push(Action::Propose(Command::ReportExternalSlots {
+                node: self.me,
+                positions: moved,
+            }));
+        }
         if !sync.unconfirmed.is_empty() {
             // WAL before the flush LSN at which the new config took effect may only have been acked
             // under the old config; the old config can go once k new-config standbys pass that point.
@@ -555,6 +575,7 @@ impl Controller {
         if self.failover_slots.is_some() && !obs.stale_logical_slots.is_empty() {
             actions.push(Action::DropLogicalSlots(obs.stale_logical_slots.clone()));
         }
+        actions.extend(self.external_slot_copies(state, me, obs));
         actions
     }
 
@@ -608,14 +629,55 @@ impl Controller {
         })
     }
 
-    /// Replication slots the primary keeps for the other data members.
+    /// Replication slots the primary keeps: for the other data members, and for external
+    /// consumers.
     fn peer_slots(&self, state: &ClusterState) -> BTreeSet<String> {
         state
             .members
             .values()
             .filter(|m| m.id != self.me && m.role.has_data())
             .map(|m| render::slot_name(m.id))
+            .chain(
+                state
+                    .external_slots
+                    .keys()
+                    .map(|n| render::external_slot_name(n)),
+            )
             .collect()
+    }
+
+    /// A standby that can be elected keeps copies of the external slots, moved up to the
+    /// primary's reported positions but never past its own replay: once elected, it still
+    /// holds the WAL their consumers need.
+    fn external_slot_copies(
+        &self,
+        state: &ClusterState,
+        me: &Member,
+        obs: &LocalObservation,
+    ) -> Vec<Action> {
+        if state.external_slots.is_empty() || !is_candidate(me) {
+            return Vec::new();
+        }
+        let names: BTreeSet<String> = state
+            .external_slots
+            .keys()
+            .map(|n| render::external_slot_name(n))
+            .collect();
+        let advance: BTreeMap<String, Lsn> = state
+            .external_slots
+            .iter()
+            .filter_map(|(name, reported)| {
+                let slot = render::external_slot_name(name);
+                let target = Lsn(reported.as_ref()?.0.min(obs.replay_lsn.0));
+                let here = obs.slot_positions.get(&slot)?;
+                (target.0 >= here.0 + EXTERNAL_SLOT_REPORT_STEP).then_some((slot, target))
+            })
+            .collect();
+        let mut actions = vec![Action::ReconcileSlots(names)];
+        if !advance.is_empty() {
+            actions.push(Action::AdvanceSlots(advance));
+        }
+        actions
     }
 }
 
@@ -664,6 +726,9 @@ fn standby_slots_to_wait_for(
 }
 
 /// Whether the member can be elected primary.
+/// How far an external consumer must move on before the primary reports it: one WAL segment.
+const EXTERNAL_SLOT_REPORT_STEP: u64 = 16 << 20;
+
 fn is_candidate(member: &Member) -> bool {
     member.role == Role::Voter && member.admin == AdminState::Online
 }
@@ -692,6 +757,7 @@ mod tests {
             rejected_settings: BTreeSet::new(),
             restarted_for: None,
             replay_stalled: false,
+            slot_positions: BTreeMap::new(),
         }
     }
 
@@ -1189,6 +1255,7 @@ mod tests {
         let back = LocalObservation {
             restarted_for: Some(1),
             replay_stalled: false,
+            slot_positions: BTreeMap::new(),
             ..following.clone()
         };
         assert_eq!(
@@ -1351,6 +1418,67 @@ mod tests {
                 })
             )),
             "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn external_slots_are_kept_by_the_primary_and_copied_by_candidates() {
+        let mut s = cluster(3);
+        s.apply(Command::SetExternalSlot {
+            name: "dr".into(),
+            present: true,
+        })
+        .unwrap();
+        let mib = |n: u64| Lsn(n << 20);
+
+        // The primary keeps the slot and reports its consumer once it moved a segment on.
+        let mut obs = primary_obs(&s, 10);
+        obs.slot_positions = [("synod_ext_dr".to_owned(), mib(100))].into();
+        let actions = Controller::new(NodeId(1)).plan(&s, &obs);
+        let Some(Action::ReconcileSlots(slots)) = actions.first() else {
+            panic!("{actions:?}");
+        };
+        assert!(slots.contains("synod_ext_dr"), "{slots:?}");
+        let report = Command::ReportExternalSlots {
+            node: NodeId(1),
+            positions: [("dr".to_owned(), mib(100))].into(),
+        };
+        assert!(actions.contains(&Action::Propose(report.clone())));
+        s.apply(report).unwrap();
+        obs.slot_positions = [("synod_ext_dr".to_owned(), mib(110))].into();
+        let actions = Controller::new(NodeId(1)).plan(&s, &obs);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Propose(_))),
+            "less than a segment: no report"
+        );
+        assert_eq!(
+            s.apply(Command::ReportExternalSlots {
+                node: NodeId(2),
+                positions: Default::default()
+            }),
+            Err(crate::ApplyError::NotPrimary(NodeId(2)))
+        );
+
+        // A candidate keeps a copy and moves it up to the report, never past its replay.
+        let mut standby = with_conf(standby_obs(80 << 20), Some(follow_pg1("pg2")));
+        standby.slot_positions = [("synod_ext_dr".to_owned(), mib(20))].into();
+        let actions = Controller::new(NodeId(2)).plan(&s, &standby);
+        assert!(actions.contains(&Action::ReconcileSlots(["synod_ext_dr".to_owned()].into())));
+        assert!(actions.contains(&Action::AdvanceSlots(
+            [("synod_ext_dr".to_owned(), mib(80))].into()
+        )));
+        // A learner does not.
+        s.apply(Command::SetRole {
+            id: NodeId(3),
+            role: Role::Learner,
+        })
+        .unwrap();
+        let learner = with_conf(standby_obs(80 << 20), Some(follow_pg1("pg3")));
+        assert!(
+            !Controller::new(NodeId(3))
+                .plan(&s, &learner)
+                .iter()
+                .any(|a| matches!(a, Action::ReconcileSlots(_) | Action::AdvanceSlots(_)))
         );
     }
 

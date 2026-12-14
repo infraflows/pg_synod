@@ -34,6 +34,9 @@ service AdminService {
   // Standby cluster: change the upstream the standby leader replicates from, or, with no
   // upstream, turn the cluster into an ordinary one (disaster recovery).
   rpc SetUpstream(SetUpstreamRequest) returns (SetUpstreamResponse);
+  // Adds or removes a physical slot kept for a consumer outside the cluster, such as a
+  // standby cluster: the primary keeps it, and every standby that can be elected a copy.
+  rpc SetExternalSlot(SetExternalSlotRequest) returns (SetExternalSlotResponse);
   // Sets or removes a cluster-wide PostgreSQL setting, which every data member writes into
   // its managed.conf if its server accepts the value.
   rpc SetSetting(SetSettingRequest) returns (SetSettingResponse);
@@ -85,6 +88,9 @@ message GetStatusResponse {
   RestartStatus restart = 11;
   // Set for a standby cluster: where its standby leader (the epoch's primary) replicates from.
   Upstream upstream = 12;
+  // Slots kept for external consumers: slot name and the primary's latest reported
+  // restart_lsn, 0 before the first report.
+  map<string, uint64> external_slots = 13;
 }
 
 message RestartStatus {
@@ -220,6 +226,16 @@ message SetUpstreamRequest {
 }
 
 message SetUpstreamResponse {}
+
+message SetExternalSlotRequest {
+  // Lowercase letters, digits and '_'; the slot is synod_ext_<name>.
+  string name = 1;
+  bool present = 2;
+}
+
+message SetExternalSlotResponse {
+  string slot_name = 1;
+}
 
 message SetSettingRequest {
   string name = 1;

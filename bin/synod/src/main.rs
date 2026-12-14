@@ -83,6 +83,9 @@ time, 2 bad usage, 3 unreachable:
   promote-cluster
               standby cluster: stop following the upstream and elect a primary (disaster
               recovery; the upstream cluster is not told)
+  add-external-slot <name> | drop-external-slot <name>
+              keep physical slot synod_ext_<name> for a consumer outside the cluster, such
+              as a standby cluster, on the primary and every standby that can be elected
 
 SECURITY: [--tls-ca <file> --tls-cert <file> --tls-key <file>] [--auth-secret-file <file>]
               mutual TLS with the cluster, and the cluster secret file; with -D,

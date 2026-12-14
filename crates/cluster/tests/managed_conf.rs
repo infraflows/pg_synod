@@ -68,6 +68,7 @@ fn observation(in_recovery: bool) -> LocalObservation {
         rejected_settings: BTreeSet::new(),
         restarted_for: None,
         replay_stalled: false,
+        slot_positions: BTreeMap::new(),
     }
 }
 

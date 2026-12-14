@@ -138,6 +138,41 @@ fn set_upstream(conninfo: &str, slot: default!(Option<&str>, "NULL")) {
     call_local(|mut c| async move { c.set_upstream(request).await });
 }
 
+/// Keeps physical slot synod_ext_<name> for a consumer outside the cluster, such as a standby
+/// cluster (its `upstream_slot`): on the primary, and as a copy on every standby that can be
+/// elected, advanced as the consumer moves on, so that it survives a failover. Returns the
+/// slot's name.
+#[pg_extern]
+fn add_external_slot(name: &str) -> String {
+    set_external_slot(name, true)
+}
+
+/// Stops keeping slot synod_ext_<name>; its copies go after an hour unused.
+#[pg_extern]
+fn drop_external_slot(name: &str) {
+    set_external_slot(name, false);
+}
+
+fn set_external_slot(name: &str, present: bool) -> String {
+    let request = pb::SetExternalSlotRequest {
+        name: name.to_owned(),
+        present,
+    };
+    call_local(|mut c| async move { c.set_external_slot(request).await }).slot_name
+}
+
+/// The slots kept for external consumers, with the primary's latest reported restart_lsn.
+#[pg_extern]
+fn external_slots()
+-> TableIterator<'static, (name!(slot_name, String), name!(restart_lsn, Option<String>))> {
+    let rows: Vec<_> = status()
+        .external_slots
+        .into_iter()
+        .map(|(name, lsn)| (name, (lsn != 0).then(|| cluster::Lsn(lsn).to_string())))
+        .collect();
+    TableIterator::new(rows)
+}
+
 /// Disaster recovery: turns this standby cluster into an ordinary one. It stops replicating
 /// from the upstream, and its standby leader (or the most advanced member) is promoted. The
 /// upstream cluster is not told: make sure applications no longer write there.

@@ -255,6 +255,10 @@ pub struct GetStatusResponse {
     /// Set for a standby cluster: where its standby leader (the epoch's primary) replicates from.
     #[prost(message, optional, tag="12")]
     pub upstream: ::core::option::Option<Upstream>,
+    /// Slots kept for external consumers: slot name and the primary's latest reported
+    /// restart_lsn, 0 before the first report.
+    #[prost(map="string, uint64", tag="13")]
+    pub external_slots: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RestartStatus {
@@ -439,6 +443,19 @@ pub struct SetUpstreamRequest {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetUpstreamResponse {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetExternalSlotRequest {
+    /// Lowercase letters, digits and '_'; the slot is synod_ext_<name>.
+    #[prost(string, tag="1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bool, tag="2")]
+    pub present: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetExternalSlotResponse {
+    #[prost(string, tag="1")]
+    pub slot_name: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetSettingRequest {

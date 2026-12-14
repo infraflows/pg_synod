@@ -397,6 +397,21 @@ impl AdminService for AdminServer {
         Ok(Response::new(pb::SetUpstreamResponse {}))
     }
 
+    async fn set_external_slot(
+        &self,
+        request: Request<pb::SetExternalSlotRequest>,
+    ) -> Result<Response<pb::SetExternalSlotResponse>, Status> {
+        let request = request.into_inner();
+        let slot_name = cluster::render::external_slot_name(&request.name);
+        self.0
+            .propose(Command::SetExternalSlot {
+                name: request.name,
+                present: request.present,
+            })
+            .await?;
+        Ok(Response::new(pb::SetExternalSlotResponse { slot_name }))
+    }
+
     async fn cancel_restart(
         &self,
         _request: Request<pb::CancelRestartRequest>,
@@ -471,6 +486,16 @@ pub fn status_response(
         cluster_level: state.level(),
         failover_paused: state.failover_paused,
         upstream: state.upstream.clone().map(pb::Upstream::from),
+        external_slots: state
+            .external_slots
+            .iter()
+            .map(|(name, lsn)| {
+                (
+                    cluster::render::external_slot_name(name),
+                    lsn.map_or(0, |l| l.0),
+                )
+            })
+            .collect(),
         restart: state.restart.as_ref().map(|r| pb::RestartStatus {
             id: r.id,
             remaining_ids: r.remaining.iter().map(|id| id.0).collect(),
@@ -546,6 +571,14 @@ impl Inner {
         let Some(epoch) = state.epoch.clone() else {
             return Err(Status::unavailable("the cluster has no primary yet"));
         };
+        if epoch.primary.0 == self.id && state.upstream.is_some() {
+            // A standby cluster commits nothing itself: everything it has is what its standby
+            // leader received from the upstream, so reads wait for that.
+            return self
+                .fresh_local_status()
+                .and_then(|s| s.position)
+                .ok_or_else(|| Status::unavailable("the standby leader reports no position"));
+        }
         if epoch.primary.0 == self.id {
             // Without a lease another member may already have been elected, and this node's
             // commits would miss the new primary's.

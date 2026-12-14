@@ -7,6 +7,17 @@ The ordering of items is not stable, it is driven by a dependency graph.
 /* </end connected objects> */
 
 /* <begin connected objects> */
+-- crates/pg_synod/src/admin.rs:145
+-- pg_synod::admin::add_external_slot
+CREATE  FUNCTION "add_external_slot"(
+	"name" TEXT /* & str */
+) RETURNS TEXT /* String */
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'add_external_slot_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
 -- crates/pg_synod/src/admin.rs:91
 -- pg_synod::admin::bootstrap
 CREATE  FUNCTION "bootstrap"(
@@ -18,7 +29,7 @@ AS 'MODULE_PATHNAME', 'bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:287
+-- crates/pg_synod/src/admin.rs:322
 -- pg_synod::admin::cancel_restart
 CREATE  FUNCTION "cancel_restart"() RETURNS void
 STRICT
@@ -27,7 +38,7 @@ AS 'MODULE_PATHNAME', 'cancel_restart_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:489
+-- crates/pg_synod/src/admin.rs:524
 -- pg_synod::admin::cluster_status
 CREATE  FUNCTION "cluster_status"() RETURNS TABLE (
 	"cluster_id" TEXT,  /* String */
@@ -52,7 +63,7 @@ AS 'MODULE_PATHNAME', 'cluster_status_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:304
+-- crates/pg_synod/src/admin.rs:339
 -- pg_synod::admin::conninfo
 CREATE  FUNCTION "conninfo"(
 	"target" TEXT DEFAULT 'primary', /* & str */
@@ -68,7 +79,30 @@ AS 'MODULE_PATHNAME', 'conninfo_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:152
+-- crates/pg_synod/src/admin.rs:151
+-- pg_synod::admin::drop_external_slot
+CREATE  FUNCTION "drop_external_slot"(
+	"name" TEXT /* & str */
+) RETURNS void
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'drop_external_slot_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
+-- crates/pg_synod/src/admin.rs:165
+-- pg_synod::admin::external_slots
+CREATE  FUNCTION "external_slots"() RETURNS TABLE (
+	"slot_name" TEXT,  /* String */
+	"restart_lsn" TEXT  /* Option < String > */
+)
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'external_slots_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
+-- crates/pg_synod/src/admin.rs:187
 -- pg_synod::admin::join
 CREATE  FUNCTION "join"(
 	"seed" TEXT DEFAULT NULL, /* Option < & str > */
@@ -109,7 +143,7 @@ AS 'MODULE_PATHNAME', 'local_status_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:437
+-- crates/pg_synod/src/admin.rs:472
 -- pg_synod::admin::members
 CREATE  FUNCTION "members"() RETURNS TABLE (
 	"id" bigint,  /* i64 */
@@ -130,7 +164,7 @@ AS 'MODULE_PATHNAME', 'members_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:234
+-- crates/pg_synod/src/admin.rs:269
 -- pg_synod::admin::pause
 CREATE  FUNCTION "pause"() RETURNS void
 STRICT
@@ -139,7 +173,7 @@ AS 'MODULE_PATHNAME', 'pause_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:144
+-- crates/pg_synod/src/admin.rs:179
 -- pg_synod::admin::promote_cluster
 CREATE  FUNCTION "promote_cluster"() RETURNS TEXT /* String */
 STRICT
@@ -148,7 +182,7 @@ AS 'MODULE_PATHNAME', 'promote_cluster_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:179
+-- crates/pg_synod/src/admin.rs:214
 -- pg_synod::admin::remove_member
 CREATE  FUNCTION "remove_member"(
 	"id" bigint /* i64 */
@@ -159,7 +193,7 @@ AS 'MODULE_PATHNAME', 'remove_member_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:250
+-- crates/pg_synod/src/admin.rs:285
 -- pg_synod::admin::restart
 CREATE  FUNCTION "restart"(
 	"pending_only" bool DEFAULT true /* bool */
@@ -170,7 +204,7 @@ AS 'MODULE_PATHNAME', 'restart_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:240
+-- crates/pg_synod/src/admin.rs:275
 -- pg_synod::admin::resume
 CREATE  FUNCTION "resume"() RETURNS void
 STRICT
@@ -179,7 +213,7 @@ AS 'MODULE_PATHNAME', 'resume_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:186
+-- crates/pg_synod/src/admin.rs:221
 -- pg_synod::admin::set_role
 CREATE  FUNCTION "set_role"(
 	"id" bigint, /* i64 */
@@ -191,7 +225,7 @@ AS 'MODULE_PATHNAME', 'set_role_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:341
+-- crates/pg_synod/src/admin.rs:376
 -- pg_synod::admin::set_setting
 CREATE  FUNCTION "set_setting"(
 	"name" TEXT, /* & str */
@@ -202,7 +236,7 @@ AS 'MODULE_PATHNAME', 'set_setting_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:220
+-- crates/pg_synod/src/admin.rs:255
 -- pg_synod::admin::set_sync_mode
 CREATE  FUNCTION "set_sync_mode"(
 	"mode" TEXT /* & str */
@@ -224,7 +258,7 @@ AS 'MODULE_PATHNAME', 'set_upstream_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:197
+-- crates/pg_synod/src/admin.rs:232
 -- pg_synod::admin::set_weight
 CREATE  FUNCTION "set_weight"(
 	"id" bigint, /* i64 */
@@ -236,7 +270,7 @@ AS 'MODULE_PATHNAME', 'set_weight_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:408
+-- crates/pg_synod/src/admin.rs:443
 -- pg_synod::admin::set_zone
 CREATE  FUNCTION "set_zone"(
 	"id" bigint, /* i64 */
@@ -248,7 +282,7 @@ AS 'MODULE_PATHNAME', 'set_zone_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:421
+-- crates/pg_synod/src/admin.rs:456
 -- pg_synod::admin::set_zone_priority
 CREATE  FUNCTION "set_zone_priority"(
 	"zones" TEXT[], /* Vec < String > */
@@ -260,7 +294,7 @@ AS 'MODULE_PATHNAME', 'set_zone_priority_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:375
+-- crates/pg_synod/src/admin.rs:410
 -- pg_synod::admin::settings
 CREATE  FUNCTION "settings"() RETURNS TABLE (
 	"name" TEXT,  /* String */
@@ -275,7 +309,7 @@ AS 'MODULE_PATHNAME', 'settings_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:209
+-- crates/pg_synod/src/admin.rs:244
 -- pg_synod::admin::switchover
 CREATE  FUNCTION "switchover"(
 	"target" bigint /* i64 */
@@ -311,7 +345,7 @@ VOLATILE PARALLEL RESTRICTED LANGUAGE c AS 'MODULE_PATHNAME', 'wait_for_primary_
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:568
+-- crates/pg_synod/src/admin.rs:603
 -- finalize
 
 GRANT USAGE ON SCHEMA synod TO PUBLIC;

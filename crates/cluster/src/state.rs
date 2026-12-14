@@ -164,6 +164,18 @@ pub enum Command {
     SetUpstream {
         upstream: Option<Upstream>,
     },
+    /// Adds (or with `present: false` removes) a physical slot kept for a consumer outside the
+    /// cluster, such as a standby cluster, named `synod_ext_<name>` (see
+    /// [`ClusterState::external_slots`]).
+    SetExternalSlot {
+        name: String,
+        present: bool,
+    },
+    /// The primary's restart_lsn of each external slot, reported as its consumer moves on.
+    ReportExternalSlots {
+        node: NodeId,
+        positions: BTreeMap<String, Lsn>,
+    },
     /// Relaxed mode only: run without synchronous standbys (or again with them). Proposed by
     /// the leader when none of the primary's sync standbys is available, and when one is back.
     SetSyncDegraded {
@@ -216,6 +228,8 @@ impl Command {
             | Command::RestartDone { .. }
             | Command::CancelRestart
             | Command::SetUpstream { .. }
+            | Command::SetExternalSlot { .. }
+            | Command::ReportExternalSlots { .. }
             | Command::SetSyncDegraded { .. }
             | Command::SetSetting { .. }
             | Command::SetZone { .. }
@@ -314,6 +328,8 @@ pub enum ApplyError {
     NotStandbyCluster,
     #[error("the upstream conninfo must not be empty")]
     EmptyUpstream,
+    #[error("member {0} is not the settled primary")]
+    NotPrimary(NodeId),
 }
 
 /// One timeline switch made by a promotion.
@@ -358,6 +374,12 @@ pub struct ClusterState {
     /// cluster.
     #[serde(default)]
     pub upstream: Option<Upstream>,
+    /// Physical slots kept for consumers outside the cluster, by name, with the primary's
+    /// latest reported restart_lsn. The primary keeps each one, and every standby that can be
+    /// elected keeps a copy advanced up to that position, so that a new primary still holds
+    /// the WAL the consumer needs.
+    #[serde(default)]
+    pub external_slots: BTreeMap<String, Option<Lsn>>,
 }
 
 /// The upstream of a standby cluster, typically the primary of another pg_synod cluster in
@@ -889,6 +911,27 @@ impl ClusterState {
                     return Err(ApplyError::EmptyUpstream);
                 }
                 self.upstream = upstream;
+            }
+            Command::SetExternalSlot { name, present } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                validate_name(&name)?;
+                if present {
+                    self.external_slots.entry(name).or_insert(None);
+                } else {
+                    self.external_slots.remove(&name);
+                }
+            }
+            Command::ReportExternalSlots { node, positions } => {
+                if self.primary() != Some(node) || self.transition.is_some() {
+                    return Err(ApplyError::NotPrimary(node));
+                }
+                for (name, lsn) in positions {
+                    if let Some(known) = self.external_slots.get_mut(&name) {
+                        *known = Some(lsn);
+                    }
+                }
             }
             Command::SetFailoverPaused { paused } => {
                 if self.cluster_id.is_none() {

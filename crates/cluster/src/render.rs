@@ -69,6 +69,11 @@ pub fn primary_conninfo(primary: &Member, self_name: &str, dbname: Option<&str>)
     conninfo
 }
 
+/// Name of the physical replication slot kept for external consumer `name`.
+pub fn external_slot_name(name: &str) -> String {
+    format!("synod_ext_{name}")
+}
+
 /// primary_conninfo for a standby cluster's leader streaming from its upstream.
 pub fn upstream_conninfo(upstream: &crate::Upstream, self_name: &str) -> String {
     format!(

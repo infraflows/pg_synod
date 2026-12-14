@@ -42,6 +42,8 @@ pub struct StatusView {
     pub restart: Option<RestartView>,
     /// Standby cluster: the conninfo its standby leader replicates from.
     pub upstream: Option<String>,
+    /// Slots kept for external consumers, with the primary's latest reported position.
+    pub external_slots: BTreeMap<String, Option<String>>,
     pub health: Health,
 }
 
@@ -313,6 +315,16 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             .map(|m| m.name.clone())
             .collect(),
         failover_paused: status.failover_paused,
+        external_slots: status
+            .external_slots
+            .iter()
+            .map(|(name, lsn)| {
+                (
+                    name.clone(),
+                    (*lsn != 0).then(|| cluster::Lsn(*lsn).to_string()),
+                )
+            })
+            .collect(),
         upstream: status.upstream.as_ref().map(|u| match &u.slot {
             Some(slot) => format!("{} (slot {slot})", u.conninfo),
             None => u.conninfo.clone(),
@@ -385,6 +397,17 @@ pub fn render_text(view: &StatusView) -> String {
     }
     if let Some(upstream) = &view.upstream {
         let _ = writeln!(out, "upstream    {upstream}   [standby cluster]");
+    }
+    if !view.external_slots.is_empty() {
+        let slots: Vec<String> = view
+            .external_slots
+            .iter()
+            .map(|(name, lsn)| match lsn {
+                Some(lsn) => format!("{name} at {lsn}"),
+                None => name.clone(),
+            })
+            .collect();
+        let _ = writeln!(out, "ext. slots  {}", slots.join(", "));
     }
     if view.failover_paused {
         let _ = writeln!(out, "maintenance automatic failover paused");
@@ -685,6 +708,7 @@ mod tests {
             failover_paused: false,
             restart: None,
             upstream: None,
+            external_slots: Default::default(),
             cluster_level: 1,
         }
     }

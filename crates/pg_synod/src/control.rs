@@ -178,6 +178,7 @@ impl ControlLoop {
             not_streaming_for: self.streamed_at.elapsed(),
             rejected_settings: self.rejected_settings(&state),
             restarted_for: files::restarted_for(&self.data_dir),
+            slot_positions: sql.slot_positions.clone(),
             replay_stalled: !obs.wal_receiver_streaming
                 && self.replay_seen.1.elapsed() >= REPLAY_STALL,
         };
@@ -250,6 +251,7 @@ impl ControlLoop {
             }
             Action::ReconcileSlots(slots) => spi::reconcile_slots(&slots),
             Action::DropLogicalSlots(slots) => spi::drop_logical_slots(&slots),
+            Action::AdvanceSlots(targets) => spi::advance_slots(&targets),
             Action::Fence => {
                 if !fence::is_fenced() {
                     fence::set_fenced();

@@ -66,6 +66,8 @@ pub struct SpiObservation {
     pub stale_logical_slots: BTreeSet<String>,
     /// Settings that take effect only once the server restarts.
     pub pending_restart: Vec<String>,
+    /// restart_lsn of the physical slots kept for external consumers.
+    pub slot_positions: BTreeMap<String, Lsn>,
 }
 
 pub fn observe(primary: bool) -> Option<SpiObservation> {
@@ -141,12 +143,32 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
             Ok::<_, pgrx::spi::Error>(())
         })
         .unwrap_or_else(|e| warning!("pg_synod: reading pg_settings: {e}"));
+        let mut slot_positions = BTreeMap::new();
+        Spi::connect(|client| {
+            let rows = client.select(
+                "SELECT slot_name::text, restart_lsn::text FROM pg_replication_slots \
+                 WHERE slot_type = 'physical' AND slot_name LIKE 'synod\\_ext\\_%' \
+                 AND restart_lsn IS NOT NULL",
+                None,
+                &[],
+            )?;
+            for row in rows {
+                if let (Some(name), Some(lsn)) = (row.get::<String>(1)?, row.get::<String>(2)?)
+                    && let Ok(lsn) = lsn.parse()
+                {
+                    slot_positions.insert(name, lsn);
+                }
+            }
+            Ok::<_, pgrx::spi::Error>(())
+        })
+        .unwrap_or_else(|e| warning!("pg_synod: reading external slots: {e}"));
         SpiObservation {
             managed,
             replication,
             replay,
             stale_logical_slots,
             pending_restart,
+            slot_positions,
         }
     })
 }
@@ -308,6 +330,19 @@ pub fn reconcile_slots(wanted: &BTreeSet<String>) {
             UNWANTED_SINCE.with(|since| since.borrow_mut().remove(&name));
         }
     });
+}
+
+/// Moves physical slots forward, never past what this server flushed or replayed (the
+/// server clamps the target).
+pub fn advance_slots(targets: &BTreeMap<String, Lsn>) {
+    for (name, lsn) in targets {
+        // Slot names are synod_ext_ and a validated name: [a-z0-9_] only.
+        let sql =
+            format!("SELECT end_lsn::text FROM pg_replication_slot_advance('{name}', '{lsn}')");
+        guarded("advancing a replication slot", move || {
+            select_one::<String>(&sql)
+        });
+    }
 }
 
 /// Drops logical slots; an active one fails, is logged and is tried again next cycle.

@@ -108,6 +108,14 @@ fn commands() -> Vec<Command> {
                 slot: Some("dr".into()),
             }),
         },
+        Command::SetExternalSlot {
+            name: "dr".into(),
+            present: true,
+        },
+        Command::ReportExternalSlots {
+            node: NodeId(3),
+            positions: [("dr".to_owned(), Lsn(0x3000000))].into(),
+        },
         Command::SetSyncDegraded { degraded: true },
         Command::SetSetting {
             name: "work_mem".into(),
@@ -156,6 +164,8 @@ fn variant(command: &Command) -> &'static str {
         Command::RestartDone { .. } => "RestartDone",
         Command::CancelRestart => "CancelRestart",
         Command::SetUpstream { .. } => "SetUpstream",
+        Command::SetExternalSlot { .. } => "SetExternalSlot",
+        Command::ReportExternalSlots { .. } => "ReportExternalSlots",
         Command::SetSyncDegraded { .. } => "SetSyncDegraded",
         Command::SetSetting { .. } => "SetSetting",
         Command::SetZone { .. } => "SetZone",
@@ -200,6 +210,10 @@ fn state() -> ClusterState {
         mode: SyncMode::Relaxed,
     });
     apply(Command::SetFailoverPaused { paused: true });
+    apply(Command::SetExternalSlot {
+        name: "dr".into(),
+        present: true,
+    });
     apply(Command::BeginRestart {
         members: vec![NodeId(1), NodeId(2), NodeId(3)],
     });
@@ -275,7 +289,7 @@ fn level1_commands_still_read() {
     let commands = commands();
     let mut names: Vec<&str> = commands.iter().map(variant).collect();
     names.dedup();
-    assert_eq!(names.len(), 25, "one of every command, in the order above");
+    assert_eq!(names.len(), 27, "one of every command, in the order above");
     assert!(commands.iter().all(|c| c.min_level() == 1));
     check("commands.json", &commands);
 }

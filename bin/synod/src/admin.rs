@@ -8,7 +8,7 @@ use protocol::synod::v1 as pb;
 use protocol::synod::v1::admin_service_client::AdminServiceClient;
 
 /// The commands this module handles; see [`run`].
-pub const COMMANDS: [&str; 15] = [
+pub const COMMANDS: [&str; 17] = [
     "switch-over",
     "pause",
     "resume",
@@ -24,6 +24,8 @@ pub const COMMANDS: [&str; 15] = [
     "remove-member",
     "set-upstream",
     "promote-cluster",
+    "add-external-slot",
+    "drop-external-slot",
 ];
 
 /// How a command failed, and the exit code that goes with it.
@@ -244,6 +246,9 @@ pub fn check(command: &str, options: &Options) -> Result<(), Failure> {
             positional(options, 0, "no arguments").map(|_| ())
         }
         "set-upstream" => positional(options, 1, "the upstream conninfo").map(|_| ()),
+        "add-external-slot" | "drop-external-slot" => {
+            positional(options, 1, "the slot's name").map(|_| ())
+        }
         "set" => positional(options, 2, "a setting name and a value").map(|_| ()),
         "reset" | "remove-member" => positional(options, 1, "one argument").map(|_| ()),
         "set-sync-mode" => {
@@ -286,6 +291,22 @@ pub fn run(command: &str, options: &Options, session: &mut Session) -> Result<St
             })
         }
         "restart" => restart(options, session),
+        "add-external-slot" | "drop-external-slot" => {
+            let present = command == "add-external-slot";
+            let request = pb::SetExternalSlotRequest {
+                name: args[0].clone(),
+                present,
+            };
+            let reply = session.call(|mut c| async move { c.set_external_slot(request).await })?;
+            Ok(if present {
+                format!(
+                    "slot {} is kept on the primary and on every standby that can be elected",
+                    reply.slot_name
+                )
+            } else {
+                format!("slot {} is no longer kept", reply.slot_name)
+            })
+        }
         "set-upstream" | "promote-cluster" => {
             let upstream = (command == "set-upstream").then(|| pb::Upstream {
                 conninfo: args[0].clone(),

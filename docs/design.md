@@ -204,7 +204,7 @@ bin/
 | `read.rs` | 读一致性：共享内存中的提交位置、提交回调、`ExecutorStart_hook`、`synod.last_commit_lsn()`、`synod.wait_for_lsn()`、`synod.wait_for_primary()`，见第 5 节 |
 | `flow.rs` | 流控：共享内存中的提交延迟，写事务提交时按它睡眠 |
 | `callback.rs` | 用户回调：角色变化时按顺序运行 `synod.callback` 脚本，见“回调与 VIP” |
-| `api.rs` / `admin.rs` | `synod.version()`、`synod.local_status()`；`synod.bootstrap(upstream, upstream_slot)`、`join(seed, role)`、`remove_member(id)`、`set_role(id, role)`、`set_weight(id, weight)`、`set_sync_mode(mode)`、`pause()`、`resume()`、`restart(pending_only)`、`cancel_restart()`、`set_upstream(conninfo, slot)`、`promote_cluster()`、`switchover(target)`、`set_setting(name, value)`、`settings()`、`set_zone(id, zone)`、`set_zone_priority(zones, failback_after_ms)`、`members()`、`cluster_status()`、`conninfo(target, ...)`（会话进程通过本机 gRPC 调用后台进程里的 AdminService） |
+| `api.rs` / `admin.rs` | `synod.version()`、`synod.local_status()`；`synod.bootstrap(upstream, upstream_slot)`、`join(seed, role)`、`remove_member(id)`、`set_role(id, role)`、`set_weight(id, weight)`、`set_sync_mode(mode)`、`pause()`、`resume()`、`restart(pending_only)`、`cancel_restart()`、`set_upstream(conninfo, slot)`、`promote_cluster()`、`add_external_slot(name)`、`drop_external_slot(name)`、`external_slots()`、`switchover(target)`、`set_setting(name, value)`、`settings()`、`set_zone(id, zone)`、`set_zone_priority(zones, failback_after_ms)`、`members()`、`cluster_status()`、`conninfo(target, ...)`（会话进程通过本机 gRPC 调用后台进程里的 AdminService） |
 | `managed_conf.rs` | 原子读写 `$PGDATA/pg_synod/managed.conf` |
 
 **安全启动。** 已入组的节点每次启动都由 `_PG_init` 创建 `standby.signal`：前主库重启后必须重新被选举才能接受写入。整个集群重启后，所有节点都以备库启动，原主库的控制器发现自己“应为主库却在恢复中”，发起重新选主。
@@ -268,6 +268,8 @@ synod status --address 10.0.0.2:7432 --json
 | `synod set-sync-mode strict\|relaxed` | 同步模式 |
 | `synod set-role <member> voter\|learner\|witness`、`set-weight <member> <0-255>`、`set-admin <member> online\|maintenance`、`set-zone <member> <zone>`、`remove-member <member>` | 成员属性与移除 |
 | `synod set-zone-priority dc1,dc2 [--failback-after <ms>]` | 机房优先级与自动回切 |
+| `synod set-upstream <conninfo> [--slot <slot>]`、`synod promote-cluster` | 备用集群：更换上游、容灾提升 |
+| `synod add-external-slot <name>`、`synod drop-external-slot <name>` | 为集群外的消费者（如备用集群）维护跨故障转移的物理槽 |
 
 退出码：0 完成，1 被集群拒绝或没有在超时内完成，2 用法错误（参数在连接集群之前就校验），3 无法连接。
 
@@ -436,9 +438,11 @@ psql -c "SELECT synod.bootstrap(upstream => 'host=10.0.0.1,10.0.0.2 port=5432 us
 - 故障检测把处于恢复中的备用 leader 的心跳也算作存活；宽松模式降级、机房回切不在备用集群里进行；维护模式、switchover、滚动重启照常可用。
 - `synod.set_upstream(conninfo, slot)`（`synod set-upstream`）更换上游；`synod.promote_cluster()`（`synod promote-cluster`）做容灾切换：集群不再跟随上游，备用 leader 按普通流程请求重新选举，胜者 promote 产生新时间线，集群变成普通集群。普通集群不能再变回备用集群。上游集群不会收到通知，切换前要确保应用不再往上游写。
 - 状态：`synod status` 显示 `upstream ... [standby cluster]`，备用 leader 的状态是 `standby-leader`，没有从上游流复制时才算问题；复制延迟相对于备用 leader 计算。`synod.cluster_status()` 有 `upstream` 列，HTTP 有 Patroni 同名的 `/standby-leader`。
-- 限制：备用集群只提供最终一致读，`synod.read_consistency = before` 需要主库的提交位置，在备用集群里不可用。上游槽（`upstream_slot`）只建在上游当时的主库上，上游故障转移后新主库没有这个槽，所以对 pg_synod 上游建议不用槽，而是靠上游的 `wal_keep_size` 或 WAL 归档保留 WAL。从上游 clone 第一个成员时，clone 会在上游留下 `synod_pg_<id>` 槽，上游在 1 小时后自动删除它（见 clone 的复制槽一节）；两个集群的节点 ID 最好不重叠，以免与上游自己成员的槽同名。
+- 一致读：`synod.read_consistency = before` 在备用集群里以备用 leader 收到并落盘的位置为准：语句开始前，等本成员 replay 到备用 leader 当时的接收位置（备用 leader 自己也等 replay 追上它收到的 WAL）。读到的是整个备用集群当时拥有的数据，不是上游的最新提交。
+- 上游槽：上游是 pg_synod 集群时，在上游执行 `SELECT synod.add_external_slot('dr')`（或 `synod add-external-slot dr`）登记一个外部槽 `synod_ext_dr`，备用集群引导时用 `upstream_slot => 'synod_ext_dr'`。外部槽记在上游的集群状态里：主库维护它，消费者每前进一个 WAL 段（16 MiB）就把位置写进集群状态；每个可当选的备库（Online 的 voter）维护一个同名副本，用 `pg_replication_slot_advance` 推进到“上报的位置”和“自己 replay 位置”中较小的那个。所以上游故障转移后，新主库上已经有这个槽，保留着消费者还需要的 WAL（最多多保留一个段）。`synod.external_slots()` 和 `synod status` 显示外部槽及上报的位置，`synod.drop_external_slot(name)` 取消登记，副本按未用槽的规则一小时后删除。上游不是 pg_synod 时，`upstream_slot` 是上游上手工建好的普通槽。
+- 从上游 clone 第一个成员时，clone 会在上游留下 `synod_pg_<id>` 槽，上游在 1 小时后自动删除它（见 clone 的复制槽一节）；两个集群的节点 ID 最好不重叠，以免与上游自己成员的槽同名。
 
-实测（e2e `standby-cluster.sh`，集群 A：pg1、pg2、witness；集群 B：pg4、pg5、witness 8）：B 引导后健康，A 的写入到达 pg4 和 pg5；pg4 宕机后约 9 s 由 pg5 接任备用 leader，没有 promote，继续从 A 复制，pg4 恢复后跟随 pg5；A 的主库宕机、pg2 提升到新时间线后，B 的两个成员都跟上了新时间线；`synod promote-cluster` 后约 2 s B 选出可写的主库，数据完整，状态里不再有上游。
+实测（e2e `standby-cluster.sh`，集群 A：pg1、pg2、witness；集群 B：pg4、pg5、witness 8）：B 引导后健康，A 的写入到达 pg4 和 pg5；pg4 宕机后约 9 s 由 pg5 接任备用 leader，没有 promote，继续从 A 复制，pg4 恢复后跟随 pg5；A 的主库宕机、pg2 提升到新时间线后，B 的两个成员都跟上了新时间线，而且是通过 pg2 上早已存在的 `synod_ext_dr` 副本继续复制；B 的 pg5 以 `before` 一致读读到了 pg4 已收到的全部行；`synod promote-cluster` 后约 2 s B 选出可写的主库，数据完整，状态里不再有上游。
 
 **待重启设置与滚动重启。** 需要重启才能生效的设置（例如 `max_connections`、`shared_buffers`）下发后，每个成员在心跳里带上自己 `pg_settings.pending_restart` 为真的设置名：`synod status` 在成员表下列出“pg2 needs a restart for: max_connections”，`synod.members()` 有 `pending_restart` 列。这只是提示，不算健康问题。
 
@@ -511,7 +515,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `failover-slots.sh` | 逻辑槽故障转移（PG17 起；更早的版本只检查警告且不写入设置） |
 | `reclone.sh` | 所需 WAL 已被回收的备库自动重新克隆 |
 | `settings-zones.sh` | 集群设置与机房优先级、回切 |
-| `standby-cluster.sh` | 备用集群：备用 leader 从上游复制、成员级联复制；备用 leader 宕机后不 promote 地换人；跟随上游的故障转移和新时间线；`synod promote-cluster` 后变成普通集群 |
+| `standby-cluster.sh` | 备用集群：备用 leader 经上游的外部槽复制、成员级联复制，上游备库持有槽副本；`before` 一致读看到备用 leader 已收到的数据；备用 leader 宕机后不 promote 地换人；跟随上游的故障转移和新时间线；`synod promote-cluster` 后变成普通集群 |
 | `admin-cli.sh` | synod 管理命令：设置、成员属性、维护模式、switch-over、滚动重启，以及用法错误、被拒绝、无法连接时的退出码 |
 | `rolling-restart.sh` | 需要重启的集群设置在各成员显示为待重启；`synod.restart()` 先逐个重启备库，再 switchover 后重启旧主库；完成后设置全部生效、数据完整 |
 | `maintenance.sh` | 维护模式：原地重启主库不换主，主库停机超过故障转移超时也不切换；恢复后照常故障转移 |

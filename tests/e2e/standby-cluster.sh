@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A standby cluster: cluster B (pg4, pg5, witness 8) follows cluster A (pg1, pg2, witness 9).
-# pg4 leads B as its standby leader, streaming from A; pg5 cascades from pg4. B moves its
-# leader without a promotion when pg4 fails, follows A through A's own failover to a new
-# timeline, and becomes an ordinary, writable cluster with synod promote-cluster.
+# pg4 leads B as its standby leader, streaming from A through A's external slot synod_ext_dr;
+# pg5 cascades from pg4 and reads with read consistency before. B moves its leader without a
+# promotion when pg4 fails, follows A through A's own failover to a new timeline, on which
+# pg2 already holds the slot, and becomes an ordinary, writable cluster with promote-cluster.
 source "$(dirname "$0")/lib.sh"
 
 init_primary 1
@@ -10,6 +11,9 @@ add_member 2
 start_witness
 waitfor "cluster A is healthy" 60 healthy
 q 1 "CREATE TABLE t(v int); INSERT INTO t SELECT generate_series(1, 10)" >/dev/null
+expect_eq "A keeps a slot for B" "$(q 1 "SELECT synod.add_external_slot('dr')")" synod_ext_dr
+waitfor "pg2 holds a copy of it" 30 \
+    '[ "$(q 2 "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '"'synod_ext_dr'"'")" = 1 ]'
 
 # Cluster B: its own name and seeds, members copied from A.
 UPSTREAM="host=$SOCK,$SOCK port=$(pg_port 1),$(pg_port 2) user=postgres"
@@ -39,7 +43,8 @@ b_healthy() { b_status >/dev/null; }
 
 clone_b 4 1
 waitfor "pg4 ready to bootstrap" 20 '[ "$(q 4 "SELECT raft_state FROM synod.local_status()")" = learner ]'
-expect_eq "bootstrap a standby cluster" "$(q 4 "SELECT synod.bootstrap(upstream => '$UPSTREAM')")" \
+expect_eq "bootstrap a standby cluster" \
+    "$(q 4 "SELECT synod.bootstrap(upstream => '$UPSTREAM', upstream_slot => 'synod_ext_dr')")" \
     'bootstrapped standby cluster "dr" with this node as standby leader'
 clone_b 5 4
 q 5 "SELECT synod.join()" | grep -q joined || fail "pg5 joins B"
@@ -56,6 +61,13 @@ expect_eq "/primary on pg4" "$(http_code 4 /primary)" 503
 
 q 1 "INSERT INTO t SELECT generate_series(11, 20)" >/dev/null
 for n in 4 5; do waitfor "pg$n receives A's writes" 30 '[ "$(q '"$n"' "SELECT count(*) FROM t")" = 20 ]'; done
+q 1 "INSERT INTO t SELECT generate_series(21, 25)" >/dev/null
+waitfor "the standby leader received them" 30 '[ "$(q 4 "SELECT count(*) FROM t")" = 25 ]'
+expect_eq "a read with consistency before on pg5 sees what pg4 received" \
+    "$(qq 5 -c "SET synod.read_consistency = before" -c "SELECT count(*) FROM t" | tail -1)" 25
+expect_eq "the slot on A is in use" "$(q 1 "SELECT active FROM pg_replication_slots WHERE slot_name = 'synod_ext_dr'")" t
+q 1 "DELETE FROM t WHERE v > 20" >/dev/null
+waitfor "B follows the delete" 30 '[ "$(q 5 "SELECT count(*) FROM t")" = 20 ]'
 
 say "pg4, B's standby leader, fails"
 hold 4
@@ -77,6 +89,8 @@ release 1
 waitfor "cluster A is healthy again" 90 healthy
 q 2 "INSERT INTO t SELECT generate_series(31, 40)" >/dev/null
 for n in 4 5; do waitfor "pg$n follows A's new timeline" 60 '[ "$(q '"$n"' "SELECT count(*) FROM t")" = 40 ]'; done
+expect_eq "B streams through the slot on A's new primary" \
+    "$(q 2 "SELECT active FROM pg_replication_slots WHERE slot_name = 'synod_ext_dr'")" t
 
 say "disaster recovery: B becomes an ordinary cluster"
 "$SYNOD" promote-cluster --address "$(raft_addr 5)" $CTL_ARGS >/dev/null || fail "promote-cluster"

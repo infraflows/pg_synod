@@ -114,5 +114,8 @@
     "current": 2
   },
   "restart_seq": 1,
-  "upstream": null
+  "upstream": null,
+  "external_slots": {
+    "dr": null
+  }
 }

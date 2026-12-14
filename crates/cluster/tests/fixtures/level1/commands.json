@@ -142,6 +142,20 @@
     }
   },
   {
+    "SetExternalSlot": {
+      "name": "dr",
+      "present": true
+    }
+  },
+  {
+    "ReportExternalSlots": {
+      "node": 3,
+      "positions": {
+        "dr": 50331648
+      }
+    }
+  },
+  {
     "SetSyncDegraded": {
       "degraded": true
     }
