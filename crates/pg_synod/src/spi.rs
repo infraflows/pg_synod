@@ -64,6 +64,8 @@ pub struct SpiObservation {
     pub replay: BTreeMap<String, Lsn>,
     /// Standby only, PostgreSQL 17+: failover logical slots that are not synchronized.
     pub stale_logical_slots: BTreeSet<String>,
+    /// Settings that take effect only once the server restarts.
+    pub pending_restart: Vec<String>,
 }
 
 pub fn observe(primary: bool) -> Option<SpiObservation> {
@@ -124,11 +126,27 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
             })
             .unwrap_or_else(|e| warning!("pg_synod: reading pg_replication_slots: {e}"));
         }
+        let mut pending_restart = Vec::new();
+        Spi::connect(|client| {
+            let rows = client.select(
+                "SELECT name::text FROM pg_settings WHERE pending_restart ORDER BY name",
+                None,
+                &[],
+            )?;
+            for row in rows {
+                if let Some(name) = row.get::<String>(1)? {
+                    pending_restart.push(name);
+                }
+            }
+            Ok::<_, pgrx::spi::Error>(())
+        })
+        .unwrap_or_else(|e| warning!("pg_synod: reading pg_settings: {e}"));
         SpiObservation {
             managed,
             replication,
             replay,
             stale_logical_slots,
+            pending_restart,
         }
     })
 }

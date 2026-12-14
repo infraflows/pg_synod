@@ -65,6 +65,7 @@ fn observation(in_recovery: bool) -> LocalObservation {
         stale_logical_slots: BTreeSet::new(),
         not_streaming_for: Duration::ZERO,
         rejected_settings: BTreeSet::new(),
+        restarted_for: None,
     }
 }
 

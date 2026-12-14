@@ -92,6 +92,15 @@ fn commands() -> Vec<Command> {
             mode: SyncMode::Relaxed,
         },
         Command::SetFailoverPaused { paused: true },
+        Command::BeginRestart {
+            members: vec![NodeId(2), NodeId(1)],
+        },
+        Command::RestartNext { id: 1 },
+        Command::RestartDone {
+            id: 1,
+            node: NodeId(2),
+        },
+        Command::CancelRestart,
         Command::SetSyncDegraded { degraded: true },
         Command::SetSetting {
             name: "work_mem".into(),
@@ -135,6 +144,10 @@ fn variant(command: &Command) -> &'static str {
         Command::ConfirmSync { .. } => "ConfirmSync",
         Command::SetSyncMode { .. } => "SetSyncMode",
         Command::SetFailoverPaused { .. } => "SetFailoverPaused",
+        Command::BeginRestart { .. } => "BeginRestart",
+        Command::RestartNext { .. } => "RestartNext",
+        Command::RestartDone { .. } => "RestartDone",
+        Command::CancelRestart => "CancelRestart",
         Command::SetSyncDegraded { .. } => "SetSyncDegraded",
         Command::SetSetting { .. } => "SetSetting",
         Command::SetZone { .. } => "SetZone",
@@ -178,6 +191,10 @@ fn state() -> ClusterState {
         mode: SyncMode::Relaxed,
     });
     apply(Command::SetFailoverPaused { paused: true });
+    apply(Command::BeginRestart {
+        members: vec![NodeId(1), NodeId(2), NodeId(3)],
+    });
+    apply(Command::RestartNext { id: 1 });
     apply(Command::BeginFailover { term: Term(2) });
     apply(Command::ReportFrozen {
         term: Term(2),
@@ -249,7 +266,7 @@ fn level1_commands_still_read() {
     let commands = commands();
     let mut names: Vec<&str> = commands.iter().map(variant).collect();
     names.dedup();
-    assert_eq!(names.len(), 20, "one of every command, in the order above");
+    assert_eq!(names.len(), 24, "one of every command, in the order above");
     assert!(commands.iter().all(|c| c.min_level() == 1));
     check("commands.json", &commands);
 }

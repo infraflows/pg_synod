@@ -138,6 +138,22 @@ pub enum Command {
     SetFailoverPaused {
         paused: bool,
     },
+    /// Starts a rolling restart of these data members, e.g. for settings that need one: the
+    /// standbys one at a time, then the primary, which hands over to a restarted standby
+    /// first. See [`RollingRestart`].
+    BeginRestart {
+        members: Vec<NodeId>,
+    },
+    /// Leader: the next member of the rolling restart goes, once the cluster is healthy.
+    RestartNext {
+        id: u64,
+    },
+    /// A member restarted for rolling restart `id`.
+    RestartDone {
+        id: u64,
+        node: NodeId,
+    },
+    CancelRestart,
     /// Relaxed mode only: run without synchronous standbys (or again with them). Proposed by
     /// the leader when none of the primary's sync standbys is available, and when one is back.
     SetSyncDegraded {
@@ -185,6 +201,10 @@ impl Command {
             | Command::ConfirmSync { .. }
             | Command::SetSyncMode { .. }
             | Command::SetFailoverPaused { .. }
+            | Command::BeginRestart { .. }
+            | Command::RestartNext { .. }
+            | Command::RestartDone { .. }
+            | Command::CancelRestart
             | Command::SetSyncDegraded { .. }
             | Command::SetSetting { .. }
             | Command::SetZone { .. }
@@ -271,6 +291,14 @@ pub enum ApplyError {
     BelowClusterLevel { level: u32, cluster: u32 },
     #[error("member {member} only supports feature level {supported}")]
     MemberBelowLevel { member: NodeId, supported: u32 },
+    #[error("a rolling restart is already in progress")]
+    RestartInProgress,
+    #[error("no rolling restart {0} is in progress")]
+    NoSuchRestart(u64),
+    #[error("a rolling restart needs at least one data member")]
+    NothingToRestart,
+    #[error("member {0} is not the one restarting now")]
+    NotRestarting(NodeId),
 }
 
 /// One timeline switch made by a promotion.
@@ -305,6 +333,27 @@ pub struct ClusterState {
     /// Maintenance mode; see [`Command::SetFailoverPaused`].
     #[serde(default)]
     pub failover_paused: bool,
+    /// The rolling restart in progress, if any.
+    #[serde(default)]
+    pub restart: Option<RollingRestart>,
+    /// Id of the latest rolling restart.
+    #[serde(default)]
+    pub restart_seq: u64,
+}
+
+/// A rolling restart: data members restart one at a time, standbys first and the primary
+/// last. The leader moves on to the next member once every data member reports and every
+/// standby streams; the primary's turn starts with a switchover to a restarted standby, whose
+/// demotion restarts it. Each member reports its own restart, so no clocks are compared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollingRestart {
+    /// Tells this restart from earlier ones: a member restarted for an earlier one does not
+    /// count.
+    pub id: u64,
+    /// Members still to restart, in order; `current` is the first while it restarts.
+    pub remaining: Vec<NodeId>,
+    /// The member restarting now.
+    pub current: Option<NodeId>,
 }
 
 /// Zones in order of preference for the primary. Elections prefer a better zone among the
@@ -342,6 +391,13 @@ impl ClusterState {
     pub fn level_to_raise(&self) -> Option<u32> {
         let supported = self.members.values().map(|m| m.level).min()?;
         (self.cluster_id.is_some() && supported > self.level()).then_some(supported)
+    }
+
+    fn restart_mut(&mut self, id: u64) -> Result<&mut RollingRestart, ApplyError> {
+        self.restart
+            .as_mut()
+            .filter(|r| r.id == id)
+            .ok_or(ApplyError::NoSuchRestart(id))
     }
 
     pub fn member_by_name(&self, name: &str) -> Option<&Member> {
@@ -472,6 +528,15 @@ impl ClusterState {
                     return Err(ApplyError::InSyncConfig(id));
                 }
                 self.members.remove(&id);
+                if let Some(r) = &mut self.restart {
+                    r.remaining.retain(|n| *n != id);
+                    if r.current == Some(id) {
+                        r.current = None;
+                    }
+                    if r.remaining.is_empty() {
+                        self.restart = None;
+                    }
+                }
             }
             Command::SetRole { id, role } => {
                 self.require_stable()?;
@@ -685,6 +750,60 @@ impl ClusterState {
                 }
                 self.zone_priority = priority;
             }
+            Command::BeginRestart { members } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                if self.restart.is_some() {
+                    return Err(ApplyError::RestartInProgress);
+                }
+                let mut wanted = std::collections::BTreeSet::new();
+                for id in members {
+                    if !self.member(id)?.role.has_data() {
+                        return Err(ApplyError::NotDataMember(id));
+                    }
+                    wanted.insert(id);
+                }
+                // Standbys by id, then the primary.
+                let primary = self.primary();
+                let mut remaining: Vec<NodeId> = wanted
+                    .iter()
+                    .copied()
+                    .filter(|id| Some(*id) != primary)
+                    .collect();
+                remaining.extend(primary.filter(|p| wanted.contains(p)));
+                if remaining.is_empty() {
+                    return Err(ApplyError::NothingToRestart);
+                }
+                self.restart_seq += 1;
+                self.restart = Some(RollingRestart {
+                    id: self.restart_seq,
+                    remaining,
+                    current: None,
+                });
+            }
+            Command::RestartNext { id } => {
+                let r = self.restart_mut(id)?;
+                if r.current.is_none() {
+                    r.current = r.remaining.first().copied();
+                }
+            }
+            Command::RestartDone { id, node } => {
+                let r = self.restart_mut(id)?;
+                if r.current != Some(node) {
+                    return Err(ApplyError::NotRestarting(node));
+                }
+                r.remaining.retain(|n| *n != node);
+                r.current = None;
+                if r.remaining.is_empty() {
+                    self.restart = None;
+                }
+            }
+            Command::CancelRestart => {
+                if self.restart.take().is_none() {
+                    return Err(ApplyError::NoSuchRestart(self.restart_seq));
+                }
+            }
             Command::SetFailoverPaused { paused } => {
                 if self.cluster_id.is_none() {
                     return Err(ApplyError::NotBootstrapped);
@@ -715,7 +834,8 @@ impl ClusterState {
         Ok(())
     }
 
-    fn primary(&self) -> Option<NodeId> {
+    /// The primary of the current epoch.
+    pub fn primary(&self) -> Option<NodeId> {
         self.epoch.as_ref().map(|e| e.primary)
     }
 
@@ -1277,6 +1397,80 @@ pub(crate) mod tests {
             (Term(3), NodeId(2), Phase::Collecting)
         );
         assert!(t.reports.is_empty());
+    }
+
+    #[test]
+    fn rolling_restart_goes_standbys_first_and_one_at_a_time() {
+        let mut s = cluster(3);
+        s.apply(Command::BeginRestart {
+            members: vec![NodeId(1), NodeId(3), NodeId(2)],
+        })
+        .unwrap();
+        let r = s.restart.clone().unwrap();
+        assert_eq!(
+            r.remaining,
+            [NodeId(2), NodeId(3), NodeId(1)],
+            "primary last"
+        );
+        assert_eq!((r.id, r.current), (1, None));
+        assert_eq!(
+            s.apply(Command::BeginRestart {
+                members: vec![NodeId(2)]
+            }),
+            Err(ApplyError::RestartInProgress)
+        );
+        // Nobody may report before its turn.
+        assert_eq!(
+            s.apply(Command::RestartDone {
+                id: 1,
+                node: NodeId(2)
+            }),
+            Err(ApplyError::NotRestarting(NodeId(2)))
+        );
+        s.apply(Command::RestartNext { id: 1 }).unwrap();
+        assert_eq!(s.restart.as_ref().unwrap().current, Some(NodeId(2)));
+        // A second RestartNext while one restarts changes nothing.
+        s.apply(Command::RestartNext { id: 1 }).unwrap();
+        assert_eq!(s.restart.as_ref().unwrap().current, Some(NodeId(2)));
+        assert_eq!(
+            s.apply(Command::RestartNext { id: 7 }),
+            Err(ApplyError::NoSuchRestart(7))
+        );
+        for node in [2, 3, 1] {
+            s.apply(Command::RestartNext { id: 1 }).unwrap();
+            s.apply(Command::RestartDone {
+                id: 1,
+                node: NodeId(node),
+            })
+            .unwrap();
+        }
+        assert_eq!(s.restart, None, "done");
+
+        // The next one gets a new id; a member removed meanwhile leaves the plan.
+        s.apply(Command::BeginRestart {
+            members: vec![NodeId(2), NodeId(3)],
+        })
+        .unwrap();
+        assert_eq!(s.restart.as_ref().unwrap().id, 2);
+        s.apply(Command::SetRole {
+            id: NodeId(3),
+            role: Role::Learner,
+        })
+        .unwrap();
+        let version = s.sync.as_ref().unwrap().current.version;
+        s.apply(Command::ConfirmSync { version }).unwrap();
+        s.apply(Command::RemoveMember { id: NodeId(3) }).unwrap();
+        assert_eq!(s.restart.as_ref().unwrap().remaining, [NodeId(2)]);
+        s.apply(Command::CancelRestart).unwrap();
+        assert_eq!(s.restart, None);
+        assert_eq!(
+            s.apply(Command::CancelRestart),
+            Err(ApplyError::NoSuchRestart(2))
+        );
+        assert_eq!(
+            s.apply(Command::BeginRestart { members: vec![] }),
+            Err(ApplyError::NothingToRestart)
+        );
     }
 
     #[test]

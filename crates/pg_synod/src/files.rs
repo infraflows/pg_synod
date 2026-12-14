@@ -19,6 +19,7 @@ use pgrx::pg_sys;
 const MEMBER: &str = "pg_synod/member";
 const NEEDS_REWIND: &str = "pg_synod/needs_rewind";
 const NEEDS_RECLONE: &str = "pg_synod/needs_reclone";
+const RESTARTED_FOR: &str = "pg_synod/restarted_for";
 
 pub fn data_dir() -> PathBuf {
     // SAFETY: DataDir is set by the postmaster before shared libraries are loaded and never
@@ -54,6 +55,27 @@ pub fn request_rewind(data_dir: &Path, source_conninfo: &str) -> io::Result<()> 
 
 pub fn request_reclone(data_dir: &Path, source_conninfo: &str) -> io::Result<()> {
     write_marker(&data_dir.join(NEEDS_RECLONE), source_conninfo)
+}
+
+/// Records that this node shuts down for rolling restart `id`; read back once it runs again.
+pub fn mark_restart(data_dir: &Path, id: u64) -> io::Result<()> {
+    write_marker(&data_dir.join(RESTARTED_FOR), &id.to_string())
+}
+
+/// The rolling restart this node last shut down for, if recorded.
+pub fn restarted_for(data_dir: &Path) -> Option<u64> {
+    fs::read_to_string(data_dir.join(RESTARTED_FOR))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+pub fn clear_restart_mark(data_dir: &Path) -> io::Result<()> {
+    match fs::remove_file(data_dir.join(RESTARTED_FOR)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn write_marker(path: &Path, source_conninfo: &str) -> io::Result<()> {

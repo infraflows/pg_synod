@@ -135,12 +135,12 @@ impl Inner {
             .lock()
             .expect("peers lock poisoned")
             .iter()
-            .map(|(id, p)| (*id, (now.saturating_sub(p.last_seen), p.status)))
+            .map(|(id, p)| (*id, (now.saturating_sub(p.last_seen), p.status.clone())))
             .collect()
     }
 
     async fn send_heartbeat(&self) {
-        let Some(status) = *self.local_status.borrow() else {
+        let Some(status) = self.local_status.borrow().clone() else {
             return;
         };
         if !self.state.borrow().members.contains_key(&MemberId(self.id)) {
@@ -272,17 +272,20 @@ impl Duties {
                 self.phase_since = None;
                 self.detector = None;
                 self.failback_since = None;
-                self.watch_sync(inner, &state, &peers, now).or_else(|| {
-                    state
-                        .level_to_raise()
-                        .map(|level| Command::RaiseLevel { level })
-                })
+                self.watch_sync(inner, &state, &peers, now)
+                    .or_else(|| watch_restart(inner, &state, &peers))
+                    .or_else(|| {
+                        state
+                            .level_to_raise()
+                            .map(|level| Command::RaiseLevel { level })
+                    })
             }
             None => {
                 self.phase_since = None;
                 self.watch_primary(inner, &state, &peers, now)
                     .or_else(|| self.watch_sync(inner, &state, &peers, now))
                     .or_else(|| self.watch_zone(inner, &state, &peers, now))
+                    .or_else(|| watch_restart(inner, &state, &peers))
                     .or_else(|| {
                         state
                             .level_to_raise()
@@ -474,6 +477,59 @@ fn failback_target(
         })
         .min_by_key(|m| (priority.rank(&m.zone), std::cmp::Reverse(m.weight), m.id))
         .map(|m| m.id)
+}
+
+/// Drives a rolling restart: the next member goes once every data member reports and every
+/// standby streams; on the primary's turn, a switchover to the best streaming standby,
+/// preferring one that already restarted, restarts it through its demotion. A primary with
+/// nobody to switch over to restarts in place on its own.
+fn watch_restart(
+    inner: &Inner,
+    state: &ClusterState,
+    peers: &BTreeMap<NodeId, (Millis, pb::NodeStatus)>,
+) -> Option<Command> {
+    let r = state.restart.as_ref()?;
+    let primary = state.primary();
+    let fresh = |id: MemberId| {
+        peers
+            .get(&id.0)
+            .filter(|(age, _)| *age < inner.lease_config.failover_timeout_ms)
+            .map(|(_, s)| s)
+    };
+    let streaming =
+        |id: MemberId| fresh(id).is_some_and(|s| s.in_recovery && s.wal_receiver_streaming);
+    match r.current {
+        Some(current) if Some(current) == primary => state
+            .members
+            .values()
+            .filter(|m| m.id != current && state.is_electable(m.id) && streaming(m.id))
+            .max_by_key(|m| {
+                (
+                    !r.remaining.contains(&m.id),
+                    m.weight,
+                    std::cmp::Reverse(m.id),
+                )
+            })
+            .map(|m| Command::BeginSwitchover {
+                term: state.latest_term().next(),
+                target: m.id,
+            }),
+        Some(_) => None,
+        None => {
+            let healthy = state
+                .members
+                .values()
+                .filter(|m| m.role.has_data())
+                .all(|m| {
+                    if Some(m.id) == primary {
+                        fresh(m.id).is_some_and(|s| !s.in_recovery)
+                    } else {
+                        streaming(m.id)
+                    }
+                });
+            healthy.then_some(Command::RestartNext { id: r.id })
+        }
+    }
 }
 
 /// Proposes the election result once every live data member has reported, or once the grace

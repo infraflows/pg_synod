@@ -113,6 +113,26 @@
     }
   },
   {
+    "BeginRestart": {
+      "members": [
+        2,
+        1
+      ]
+    }
+  },
+  {
+    "RestartNext": {
+      "id": 1
+    }
+  },
+  {
+    "RestartDone": {
+      "id": 1,
+      "node": 2
+    }
+  },
+  "CancelRestart",
+  {
     "SetSyncDegraded": {
       "degraded": true
     }

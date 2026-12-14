@@ -27,6 +27,10 @@ service AdminService {
   // Maintenance mode: while paused, no automatic failover or failback starts, and a primary
   // restarted in place takes office again instead of handing over to a standby.
   rpc SetFailoverPaused(SetFailoverPausedRequest) returns (SetFailoverPausedResponse);
+  // Starts a rolling restart of these data members: standbys one at a time, then the
+  // primary after a switchover to a restarted standby. Returns the order.
+  rpc BeginRestart(BeginRestartRequest) returns (BeginRestartResponse);
+  rpc CancelRestart(CancelRestartRequest) returns (CancelRestartResponse);
   // Sets or removes a cluster-wide PostgreSQL setting, which every data member writes into
   // its managed.conf if its server accepts the value.
   rpc SetSetting(SetSettingRequest) returns (SetSettingResponse);
@@ -64,6 +68,16 @@ message GetStatusResponse {
   uint32 cluster_level = 9;
   // Maintenance mode is on: see SetFailoverPaused.
   bool failover_paused = 10;
+  // Unset when no rolling restart is in progress.
+  RestartStatus restart = 11;
+}
+
+message RestartStatus {
+  uint64 id = 1;
+  // Members still to restart, in order; current is the first while it restarts.
+  repeated uint64 remaining_ids = 2;
+  // 0 between two members.
+  uint64 current_id = 3;
 }
 
 message ZonePriority {
@@ -171,6 +185,19 @@ message SetFailoverPausedRequest {
 }
 
 message SetFailoverPausedResponse {}
+
+message BeginRestartRequest {
+  repeated uint64 member_ids = 1;
+}
+
+message BeginRestartResponse {
+  // The order the members restart in.
+  repeated uint64 member_ids = 1;
+}
+
+message CancelRestartRequest {}
+
+message CancelRestartResponse {}
 
 message SetSettingRequest {
   string name = 1;

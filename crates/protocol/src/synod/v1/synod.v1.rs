@@ -38,7 +38,7 @@ pub struct Member {
 }
 /// Runtime status reported by each node with its heartbeat. Used for observability and
 /// failure detection only; it never enters the Raft state machine.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NodeStatus {
     #[prost(bool, tag="1")]
     pub in_recovery: bool,
@@ -48,6 +48,10 @@ pub struct NodeStatus {
     pub replay_lsn: u64,
     #[prost(bool, tag="4")]
     pub wal_receiver_streaming: bool,
+    /// Settings changed in the configuration that take effect only once the server restarts
+    /// (pg_settings.pending_restart).
+    #[prost(string, repeated, tag="5")]
+    pub pending_restart: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 // Shared synod.v1 types. Each one mirrors the type of the same name in crates/cluster.
 
@@ -232,6 +236,20 @@ pub struct GetStatusResponse {
     /// Maintenance mode is on: see SetFailoverPaused.
     #[prost(bool, tag="10")]
     pub failover_paused: bool,
+    /// Unset when no rolling restart is in progress.
+    #[prost(message, optional, tag="11")]
+    pub restart: ::core::option::Option<RestartStatus>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RestartStatus {
+    #[prost(uint64, tag="1")]
+    pub id: u64,
+    /// Members still to restart, in order; current is the first while it restarts.
+    #[prost(uint64, repeated, tag="2")]
+    pub remaining_ids: ::prost::alloc::vec::Vec<u64>,
+    /// 0 between two members.
+    #[prost(uint64, tag="3")]
+    pub current_id: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ZonePriority {
@@ -381,6 +399,23 @@ pub struct SetFailoverPausedRequest {
 pub struct SetFailoverPausedResponse {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BeginRestartRequest {
+    #[prost(uint64, repeated, tag="1")]
+    pub member_ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BeginRestartResponse {
+    /// The order the members restart in.
+    #[prost(uint64, repeated, tag="1")]
+    pub member_ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CancelRestartRequest {
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CancelRestartResponse {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetSettingRequest {
     #[prost(string, tag="1")]
     pub name: ::prost::alloc::string::String,
@@ -410,7 +445,7 @@ pub struct SetZonePriorityRequest {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetZonePriorityResponse {
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HeartbeatRequest {
     /// The receiver rejects requests with an incompatible protocol version.
     #[prost(uint32, tag="1")]

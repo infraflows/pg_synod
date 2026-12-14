@@ -76,4 +76,7 @@ message NodeStatus {
   WalPosition position = 2;
   uint64 replay_lsn = 3;
   bool wal_receiver_streaming = 4;
+  // Settings changed in the configuration that take effect only once the server restarts
+  // (pg_settings.pending_restart).
+  repeated string pending_restart = 5;
 }

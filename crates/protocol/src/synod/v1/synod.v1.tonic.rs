@@ -330,6 +330,54 @@ pub mod admin_service_client {
                 .insert(GrpcMethod::new("synod.v1.AdminService", "SetFailoverPaused"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn begin_restart(
+            &mut self,
+            request: impl tonic::IntoRequest<super::BeginRestartRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::BeginRestartResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/synod.v1.AdminService/BeginRestart",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("synod.v1.AdminService", "BeginRestart"));
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn cancel_restart(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CancelRestartRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CancelRestartResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/synod.v1.AdminService/CancelRestart",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("synod.v1.AdminService", "CancelRestart"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn set_setting(
             &mut self,
             request: impl tonic::IntoRequest<super::SetSettingRequest>,
@@ -482,6 +530,20 @@ pub mod admin_service_server {
             request: tonic::Request<super::SetFailoverPausedRequest>,
         ) -> std::result::Result<
             tonic::Response<super::SetFailoverPausedResponse>,
+            tonic::Status,
+        >;
+        async fn begin_restart(
+            &self,
+            request: tonic::Request<super::BeginRestartRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::BeginRestartResponse>,
+            tonic::Status,
+        >;
+        async fn cancel_restart(
+            &self,
+            request: tonic::Request<super::CancelRestartRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CancelRestartResponse>,
             tonic::Status,
         >;
         async fn set_setting(
@@ -1015,6 +1077,96 @@ pub mod admin_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = SetFailoverPausedSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/synod.v1.AdminService/BeginRestart" => {
+                    #[allow(non_camel_case_types)]
+                    struct BeginRestartSvc<T: AdminService>(pub Arc<T>);
+                    impl<
+                        T: AdminService,
+                    > tonic::server::UnaryService<super::BeginRestartRequest>
+                    for BeginRestartSvc<T> {
+                        type Response = super::BeginRestartResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::BeginRestartRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AdminService>::begin_restart(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = BeginRestartSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/synod.v1.AdminService/CancelRestart" => {
+                    #[allow(non_camel_case_types)]
+                    struct CancelRestartSvc<T: AdminService>(pub Arc<T>);
+                    impl<
+                        T: AdminService,
+                    > tonic::server::UnaryService<super::CancelRestartRequest>
+                    for CancelRestartSvc<T> {
+                        type Response = super::CancelRestartResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CancelRestartRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AdminService>::cancel_restart(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CancelRestartSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

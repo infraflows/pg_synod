@@ -472,7 +472,7 @@ impl Inner {
         let at = *self.local_status_at.lock().expect("status time lock");
         let max_age = Duration::from_millis(self.lease_config.failover_timeout_ms);
         let fresh = at.is_some_and(|at| at.elapsed() < max_age);
-        (*self.local_status.borrow()).filter(|_| fresh)
+        self.local_status.borrow().clone().filter(|_| fresh)
     }
 
     /// A channel to the member at `addr`, shared by every call to it: it connects on first

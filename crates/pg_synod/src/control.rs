@@ -140,6 +140,7 @@ impl ControlLoop {
             position: Some(obs.position.into()),
             replay_lsn: obs.replay_lsn.0,
             wal_receiver_streaming: obs.wal_receiver_streaming,
+            pending_restart: sql.pending_restart.clone(),
         }));
 
         let state = node.cluster_state().borrow().as_ref().clone();
@@ -167,6 +168,7 @@ impl ControlLoop {
             stale_logical_slots: sql.stale_logical_slots,
             not_streaming_for: self.streamed_at.elapsed(),
             rejected_settings: self.rejected_settings(&state),
+            restarted_for: files::restarted_for(&self.data_dir),
         };
 
         self.controller.set_failover_slots(guc::failover_slots());
@@ -251,6 +253,18 @@ impl ControlLoop {
             Action::ShutdownForDemotion => {
                 log!("pg_synod: shutting down so this node restarts as a standby");
                 self.stop_server();
+            }
+            Action::ShutdownForRestart { id } => match files::mark_restart(&self.data_dir, id) {
+                Ok(()) => {
+                    log!("pg_synod: shutting down for rolling restart {id}");
+                    self.stop_server();
+                }
+                Err(e) => self.problem(format!("cannot record the rolling restart: {e}")),
+            },
+            Action::ClearRestartMarker => {
+                if let Err(e) = files::clear_restart_mark(&self.data_dir) {
+                    self.problem(format!("cannot clear the rolling restart record: {e}"));
+                }
             }
             Action::RequestRewind { source_conninfo } => {
                 fence::set_fenced();

@@ -38,6 +38,8 @@ pub struct StatusView {
     pub upgraded: Vec<String>,
     /// Maintenance mode: no automatic failover or failback.
     pub failover_paused: bool,
+    /// The rolling restart in progress.
+    pub restart: Option<RestartView>,
     pub health: Health,
 }
 
@@ -75,6 +77,16 @@ pub struct MemberView {
     /// Bytes of WAL behind the primary, when both are on the same timeline.
     pub lag_bytes: Option<u64>,
     pub last_seen_ms: Option<u64>,
+    /// Settings that take effect once this member restarts.
+    pub pending_restart: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RestartView {
+    /// The member restarting now.
+    pub current: Option<String>,
+    /// Members still to restart, in order, `current` first while it restarts.
+    pub remaining: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -105,7 +117,7 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
         .members
         .iter()
         .find(|m| m.member.as_ref().map(|x| x.id) == primary_id)
-        .and_then(|m| m.status)
+        .and_then(|m| m.status.as_ref())
         .filter(|s| !s.in_recovery)
         .and_then(|s| s.position);
 
@@ -148,7 +160,10 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
     for entry in &status.members {
         let Some(m) = &entry.member else { continue };
         let role = role_from_i32(m.role).ok();
-        let reachable = entry.status.filter(|_| entry.last_seen_ms <= STALE_MS);
+        let reachable = entry
+            .status
+            .as_ref()
+            .filter(|_| entry.last_seen_ms <= STALE_MS);
         let is_primary = Some(m.id) == primary_id;
         let state = match (role, reachable) {
             (Some(cluster::Role::Witness), _) => "witness",
@@ -201,7 +216,10 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             state: state.to_owned(),
             position: position.as_ref().map(position_text),
             lag_bytes,
-            last_seen_ms: entry.status.map(|_| entry.last_seen_ms),
+            last_seen_ms: entry.status.as_ref().map(|_| entry.last_seen_ms),
+            pending_restart: reachable
+                .map(|s| s.pending_restart.clone())
+                .unwrap_or_default(),
         });
     }
 
@@ -284,6 +302,10 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             .map(|m| m.name.clone())
             .collect(),
         failover_paused: status.failover_paused,
+        restart: status.restart.as_ref().map(|r| RestartView {
+            current: (r.current_id != 0).then(|| name(r.current_id)),
+            remaining: r.remaining_ids.iter().map(|id| name(*id)).collect(),
+        }),
         health: Health {
             healthy: problems.is_empty(),
             problems,
@@ -348,6 +370,28 @@ pub fn render_text(view: &StatusView) -> String {
     }
     if view.failover_paused {
         let _ = writeln!(out, "maintenance automatic failover paused");
+    }
+    if let Some(r) = &view.restart {
+        let line = match &r.current {
+            Some(current) => {
+                let rest: Vec<&str> = r
+                    .remaining
+                    .iter()
+                    .filter(|m| *m != current)
+                    .map(String::as_str)
+                    .collect();
+                if rest.is_empty() {
+                    format!("{current} restarting")
+                } else {
+                    format!("{current} restarting, then {}", rest.join(", "))
+                }
+            }
+            None => format!(
+                "next {} (once every member streams)",
+                r.remaining.join(", ")
+            ),
+        };
+        let _ = writeln!(out, "restart     {line}");
     }
     let upgrade = if view.upgraded.is_empty() {
         String::new()
@@ -421,6 +465,18 @@ pub fn render_text(view: &StatusView) -> String {
             .map(|(cell, w)| format!("{cell:<w$}"))
             .collect();
         let _ = writeln!(out, "{}", line.join("  ").trim_end());
+    }
+    for m in view
+        .members
+        .iter()
+        .filter(|m| !m.pending_restart.is_empty())
+    {
+        let _ = writeln!(
+            out,
+            "{} needs a restart for: {}",
+            m.name,
+            m.pending_restart.join(", ")
+        );
     }
     out.push('\n');
 
@@ -555,6 +611,7 @@ mod tests {
             position: Some(pb::WalPosition { timeline, lsn }),
             replay_lsn: lsn,
             wal_receiver_streaming: streaming,
+            pending_restart: Vec::new(),
         }
     }
 
@@ -608,6 +665,7 @@ mod tests {
             settings: Default::default(),
             zone_priority: None,
             failover_paused: false,
+            restart: None,
             cluster_level: 1,
         }
     }

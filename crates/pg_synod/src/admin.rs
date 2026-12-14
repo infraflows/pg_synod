@@ -199,6 +199,53 @@ fn resume() {
     set_failover_paused(false);
 }
 
+/// Restarts data members one at a time: the standbys first, each once the cluster is healthy
+/// again, then the primary, which first hands over to a restarted standby. By default only
+/// the members with settings waiting for a restart (pending_restart in synod.members()); with
+/// `pending_only => false`, every data member. Returns the order. Each member's server is
+/// shut down and must be started again by its service manager (systemd `Restart=always`).
+#[pg_extern]
+fn restart(pending_only: default!(bool, "true")) -> String {
+    let status = status();
+    let members: Vec<(u64, String)> = status
+        .members
+        .iter()
+        .filter_map(|entry| {
+            let m = entry.member.as_ref()?;
+            let data = !matches!(role_from_i32(m.role), Ok(cluster::Role::Witness));
+            let pending = entry
+                .status
+                .as_ref()
+                .is_some_and(|s| !s.pending_restart.is_empty());
+            (data && (pending || !pending_only)).then(|| (m.id, m.name.clone()))
+        })
+        .collect();
+    if members.is_empty() {
+        return "no member needs a restart".to_owned();
+    }
+    let request = pb::BeginRestartRequest {
+        member_ids: members.iter().map(|(id, _)| *id).collect(),
+    };
+    let reply = call_local(|mut c| async move { c.begin_restart(request).await });
+    let names: Vec<String> = reply
+        .member_ids
+        .iter()
+        .filter_map(|id| {
+            members
+                .iter()
+                .find(|(m, _)| m == id)
+                .map(|(_, n)| n.clone())
+        })
+        .collect();
+    format!("restarting {}", names.join(", then "))
+}
+
+/// Stops a rolling restart; a member restarting now still finishes.
+#[pg_extern]
+fn cancel_restart() {
+    call_local(|mut c| async move { c.cancel_restart(pb::CancelRestartRequest {}).await });
+}
+
 fn set_failover_paused(paused: bool) {
     let request = pb::SetFailoverPausedRequest { paused };
     call_local(|mut c| async move { c.set_failover_paused(request).await });
@@ -359,6 +406,7 @@ fn members() -> TableIterator<
         name!(is_primary, bool),
         name!(raft_addr, String),
         name!(pg_conninfo, String),
+        name!(pending_restart, Option<Vec<String>>),
     ),
 > {
     let status = status();
@@ -366,8 +414,11 @@ fn members() -> TableIterator<
     let rows: Vec<_> = status
         .members
         .into_iter()
-        .filter_map(|m| m.member)
-        .map(|m| {
+        .filter_map(|entry| {
+            let pending = entry.status.map(|s| s.pending_restart);
+            entry.member.map(|m| (m, pending))
+        })
+        .map(|(m, pending)| {
             let admin = match admin_state_from_i32(m.admin) {
                 Ok(cluster::AdminState::Online) => "online",
                 Ok(cluster::AdminState::Maintenance) => "maintenance",
@@ -384,6 +435,7 @@ fn members() -> TableIterator<
                 primary == Some(m.id),
                 m.raft_addr,
                 m.pg_conninfo,
+                pending,
             )
         })
         .collect();
@@ -408,6 +460,8 @@ fn cluster_status() -> TableIterator<
         name!(sync_degraded, bool),
         name!(level, i32),
         name!(failover_paused, bool),
+        name!(restart_current, Option<String>),
+        name!(restart_remaining, Option<Vec<String>>),
     ),
 > {
     let s = status();
@@ -419,6 +473,22 @@ fn cluster_status() -> TableIterator<
             Ok(pb::TransitionPhase::Promoting) => "promoting",
             _ => "unknown",
         });
+    let names: std::collections::BTreeMap<u64, String> = s
+        .members
+        .iter()
+        .filter_map(|m| m.member.as_ref())
+        .map(|m| (m.id, m.name.clone()))
+        .collect();
+    let name = |id: u64| names.get(&id).cloned().unwrap_or_else(|| id.to_string());
+    let restart_current = s
+        .restart
+        .as_ref()
+        .filter(|r| r.current_id != 0)
+        .map(|r| name(r.current_id));
+    let restart_remaining = s
+        .restart
+        .as_ref()
+        .map(|r| r.remaining_ids.iter().map(|id| name(*id)).collect());
     TableIterator::once((
         s.cluster_id,
         (s.raft_leader_id != 0).then(|| to_i64(s.raft_leader_id)),
@@ -442,6 +512,8 @@ fn cluster_status() -> TableIterator<
         s.sync.as_ref().is_some_and(|x| x.degraded),
         i32::try_from(s.cluster_level.max(1)).unwrap_or(i32::MAX),
         s.failover_paused,
+        restart_current,
+        restart_remaining,
     ))
 }
 

@@ -362,6 +362,38 @@ impl AdminService for AdminServer {
             .await?;
         Ok(Response::new(pb::SetFailoverPausedResponse {}))
     }
+
+    async fn begin_restart(
+        &self,
+        request: Request<pb::BeginRestartRequest>,
+    ) -> Result<Response<pb::BeginRestartResponse>, Status> {
+        let members = request
+            .into_inner()
+            .member_ids
+            .into_iter()
+            .map(cluster::NodeId)
+            .collect();
+        self.0.propose(Command::BeginRestart { members }).await?;
+        let order = self
+            .0
+            .state
+            .borrow()
+            .restart
+            .as_ref()
+            .map(|r| r.remaining.iter().map(|id| id.0).collect())
+            .unwrap_or_default();
+        Ok(Response::new(pb::BeginRestartResponse {
+            member_ids: order,
+        }))
+    }
+
+    async fn cancel_restart(
+        &self,
+        _request: Request<pb::CancelRestartRequest>,
+    ) -> Result<Response<pb::CancelRestartResponse>, Status> {
+        self.0.propose(Command::CancelRestart).await?;
+        Ok(Response::new(pb::CancelRestartResponse {}))
+    }
 }
 
 /// Builds the GetStatus reply from the replicated cluster state.
@@ -387,7 +419,7 @@ pub fn status_response(
                 let peer = peers.get(&m.id.0);
                 pb::MemberStatus {
                     member: Some(m.clone().into()),
-                    status: peer.map(|(_, status)| *status),
+                    status: peer.map(|(_, status)| status.clone()),
                     last_seen_ms: peer.map_or(0, |(age, _)| *age),
                 }
             })
@@ -428,6 +460,11 @@ pub fn status_response(
         raft_leader_id: raft_leader.unwrap_or(0),
         cluster_level: state.level(),
         failover_paused: state.failover_paused,
+        restart: state.restart.as_ref().map(|r| pb::RestartStatus {
+            id: r.id,
+            remaining_ids: r.remaining.iter().map(|id| id.0).collect(),
+            current_id: r.current.map_or(0, |id| id.0),
+        }),
         settings: state
             .settings
             .iter()

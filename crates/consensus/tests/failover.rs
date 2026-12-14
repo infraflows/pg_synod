@@ -86,6 +86,7 @@ fn status(in_recovery: bool, lsn: u64) -> pb::NodeStatus {
         position: Some(pb::WalPosition { timeline: 1, lsn }),
         replay_lsn: lsn,
         wal_receiver_streaming: in_recovery,
+        pending_restart: Vec::new(),
     }
 }
 

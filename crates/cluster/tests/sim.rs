@@ -406,6 +406,7 @@ impl World {
             stale_logical_slots: Default::default(),
             not_streaming_for: std::time::Duration::ZERO,
             rejected_settings: Default::default(),
+            restarted_for: None,
         };
         for action in self.controllers[p].plan(&self.brain, &obs) {
             match action {

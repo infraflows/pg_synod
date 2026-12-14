@@ -336,6 +336,7 @@ mod tests {
             }),
             replay_lsn: 100,
             wal_receiver_streaming: in_recovery,
+            pending_restart: Vec::new(),
         }
     }
 

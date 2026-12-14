@@ -173,6 +173,8 @@ pub struct LocalObservation {
     /// Cluster-wide settings this server rejects (unknown name, or a value it cannot parse);
     /// they are left out of managed.conf here.
     pub rejected_settings: BTreeSet<String>,
+    /// The rolling restart this server last shut down for, from its marker file.
+    pub restarted_for: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +193,11 @@ pub enum Action {
     Fence,
     /// Shut down the postmaster. Safe boot makes it come back as a standby.
     ShutdownForDemotion,
+    /// Record that this server restarts for rolling restart `id`, then shut the postmaster
+    /// down; the service manager starts it again.
+    ShutdownForRestart { id: u64 },
+    /// Remove the record of a rolling restart once it counted, or no longer can.
+    ClearRestartMarker,
     /// Write the needs_rewind marker and shut down the postmaster; `synod preflight` then runs
     /// pg_rewind.
     RequestRewind { source_conninfo: String },
@@ -248,6 +255,49 @@ impl Controller {
     }
 
     pub fn plan(&mut self, state: &ClusterState, obs: &LocalObservation) -> Vec<Action> {
+        let restarting = state
+            .restart
+            .as_ref()
+            .filter(|r| r.current == Some(self.me))
+            .map(|r| r.id);
+        let mut actions = self.plan_role(state, obs);
+        let Some(id) = restarting else {
+            if obs.restarted_for.is_some() {
+                actions.push(Action::ClearRestartMarker);
+            }
+            return actions;
+        };
+        if obs.restarted_for == Some(id) {
+            actions.push(Action::Propose(Command::RestartDone { id, node: self.me }));
+            return actions;
+        }
+        // A primary that has to go anyway (a switchover's demotion) restarts for the plan too.
+        if let Some(i) = actions
+            .iter()
+            .position(|a| *a == Action::ShutdownForDemotion)
+        {
+            actions[i] = Action::ShutdownForRestart { id };
+            return actions;
+        }
+        let me = state.members.get(&self.me);
+        let primary = state.primary();
+        if state.transition.is_some() || !me.is_some_and(|m| m.role.has_data()) {
+            return actions;
+        }
+        // A standby restarts now; the primary waits for the leader to switch it over, unless
+        // there is nobody to switch over to.
+        let alone = !state
+            .members
+            .keys()
+            .any(|id| *id != self.me && state.is_electable(*id));
+        if primary != Some(self.me) || alone {
+            return vec![Action::ShutdownForRestart { id }];
+        }
+        actions
+    }
+
+    /// Everything but rolling restarts.
+    fn plan_role(&mut self, state: &ClusterState, obs: &LocalObservation) -> Vec<Action> {
         let Some(member) = state.members.get(&self.me) else {
             return Vec::new();
         };
@@ -596,6 +646,7 @@ mod tests {
             stale_logical_slots: BTreeSet::new(),
             not_streaming_for: Duration::ZERO,
             rejected_settings: BTreeSet::new(),
+            restarted_for: None,
         }
     }
 
@@ -1054,6 +1105,100 @@ mod tests {
         assert_eq!(
             Controller::new(NodeId(1)).plan(&s, &obs),
             vec![Action::Fence, Action::ShutdownForDemotion]
+        );
+    }
+
+    /// cluster(3) with a rolling restart of every member in which `current` restarts now.
+    fn restarting(current: u64) -> ClusterState {
+        let mut s = cluster(3);
+        s.apply(Command::BeginRestart {
+            members: vec![NodeId(1), NodeId(2), NodeId(3)],
+        })
+        .unwrap();
+        for node in [2, 3, 1] {
+            s.apply(Command::RestartNext { id: 1 }).unwrap();
+            if node == current {
+                break;
+            }
+            s.apply(Command::RestartDone {
+                id: 1,
+                node: NodeId(node),
+            })
+            .unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn standby_restarts_on_its_turn_and_reports_once_back() {
+        let s = restarting(2);
+        let following = with_conf(standby_obs(10), Some(follow_pg1("pg2")));
+        assert_eq!(
+            Controller::new(NodeId(2)).plan(&s, &following),
+            vec![Action::ShutdownForRestart { id: 1 }]
+        );
+        // pg3 waits for its turn.
+        let pg3 = with_conf(standby_obs(10), Some(follow_pg1("pg3")));
+        assert!(Controller::new(NodeId(3)).plan(&s, &pg3).is_empty());
+        // Back after the restart, pg2 reports it, and then lets the record go.
+        let back = LocalObservation {
+            restarted_for: Some(1),
+            ..following.clone()
+        };
+        assert_eq!(
+            Controller::new(NodeId(2)).plan(&s, &back),
+            vec![Action::Propose(Command::RestartDone {
+                id: 1,
+                node: NodeId(2)
+            })]
+        );
+        let mut done = s.clone();
+        done.apply(Command::RestartDone {
+            id: 1,
+            node: NodeId(2),
+        })
+        .unwrap();
+        assert_eq!(
+            Controller::new(NodeId(2)).plan(&done, &back),
+            vec![Action::ClearRestartMarker]
+        );
+    }
+
+    #[test]
+    fn primary_waits_for_the_switchover_and_restarts_with_its_demotion() {
+        let s = restarting(1);
+        let obs = primary_obs(&s, 10);
+        let actions = Controller::new(NodeId(1)).plan(&s, &obs);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::ShutdownForRestart { .. })),
+            "{actions:?}"
+        );
+        let mut switching = s.clone();
+        switching
+            .apply(Command::BeginSwitchover {
+                term: Term(2),
+                target: NodeId(2),
+            })
+            .unwrap();
+        assert_eq!(
+            Controller::new(NodeId(1)).plan(&switching, &obs),
+            vec![Action::Fence, Action::ShutdownForRestart { id: 1 }]
+        );
+    }
+
+    #[test]
+    fn a_lone_primary_restarts_in_place() {
+        let mut s = cluster(1);
+        s.apply(Command::BeginRestart {
+            members: vec![NodeId(1)],
+        })
+        .unwrap();
+        s.apply(Command::RestartNext { id: 1 }).unwrap();
+        assert_eq!(
+            Controller::new(NodeId(1)).plan(&s, &primary_obs(&s, 10)),
+            vec![Action::ShutdownForRestart { id: 1 }]
         );
     }
 
