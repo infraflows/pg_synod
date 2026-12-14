@@ -16,13 +16,13 @@ use std::ffi::{c_int, c_long, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use consensus::Channel;
 use consensus::CommitProbe;
 use pgrx::prelude::*;
 use pgrx::{PgAtomic, pg_shmem_init};
 use protocol::PROTOCOL_VERSION;
 use protocol::synod::v1 as pb;
 use protocol::synod::v1::node_service_client::NodeServiceClient;
-use tonic::transport::Channel;
 
 use crate::guc::{self, ReadConsistency};
 
@@ -246,7 +246,8 @@ impl LocalClient {
             .enable_all()
             .build()
             .map_err(|e| format!("cannot create runtime: {e}"))?;
-        let endpoint = guc::transport()?
+        let transport = guc::transport()?;
+        let endpoint = transport
             .endpoint(address)?
             .connect_timeout(Duration::from_secs(1));
         // connect_lazy spawns the channel's worker onto the current runtime.
@@ -257,7 +258,7 @@ impl LocalClient {
         Ok(LocalClient {
             address: address.to_owned(),
             runtime,
-            client: NodeServiceClient::new(channel),
+            client: NodeServiceClient::new(transport.authenticated(channel)),
         })
     }
 }

@@ -13,6 +13,7 @@ openraft.workspace = true
 postcard.workspace = true
 protocol.workspace = true
 redb.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

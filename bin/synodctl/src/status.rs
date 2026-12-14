@@ -440,7 +440,7 @@ pub fn fetch(
             .connect()
             .await
             .map_err(|e| format!("cannot reach {address}: {e}"))?;
-        AdminServiceClient::new(channel)
+        AdminServiceClient::new(transport.authenticated(channel))
             .get_status(pb::GetStatusRequest {})
             .await
             .map(tonic::Response::into_inner)
@@ -455,9 +455,17 @@ pub fn address_from_config(pgdata: &Path) -> Result<String, String> {
         .ok_or_else(|| format!("synod.local_address is not set in {}", pgdata.display()))
 }
 
-/// The transport the member in `pgdata` uses, from its synod.tls_* settings; relative paths
-/// are taken from the data directory.
-pub fn transport_from_config(pgdata: &Path) -> Result<consensus::Transport, String> {
+/// The cluster secret the member in `pgdata` uses, from synod.auth_secret_file; a relative path
+/// is taken from the data directory.
+pub fn secret_from_config(pgdata: &Path) -> Result<Option<consensus::ClusterSecret>, String> {
+    config_setting(pgdata, "synod.auth_secret_file")
+        .map(|file| consensus::ClusterSecret::from_file(&pgdata.join(file)))
+        .transpose()
+}
+
+/// The TLS the member in `pgdata` uses, from its synod.tls_* settings; relative paths are taken
+/// from the data directory.
+pub fn tls_from_config(pgdata: &Path) -> Result<consensus::Transport, String> {
     let path = |name| config_setting(pgdata, name).map(|v| pgdata.join(v));
     let (ca, cert, key) = (
         path("synod.tls_ca_file"),

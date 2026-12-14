@@ -9,11 +9,11 @@ use std::future::Future;
 use std::time::Duration;
 
 use cluster::Role;
+use consensus::Channel;
 use pgrx::prelude::*;
 use protocol::convert::{admin_state_from_i32, role_from_i32};
 use protocol::synod::v1 as pb;
 use protocol::synod::v1::admin_service_client::AdminServiceClient;
-use tonic::transport::Channel;
 
 use crate::{guc, observe};
 
@@ -41,7 +41,7 @@ where
             .connect()
             .await
             .map_err(|e| format!("cannot reach {addr}: {e}"))?;
-        f(AdminServiceClient::new(channel))
+        f(AdminServiceClient::new(transport.authenticated(channel)))
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| status.message().to_owned())

@@ -10,12 +10,12 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cluster::lease::LeaseConfig;
 use cluster::{Member, NodeId, Role};
-use consensus::{NodeConfig, RaftRole, SynodNode, Transport};
+use consensus::{ClusterSecret, NodeConfig, RaftRole, SynodNode, Transport};
 use protocol::synod::v1 as pb;
 use protocol::synod::v1::admin_service_client::AdminServiceClient;
 
@@ -41,8 +41,12 @@ pub struct Options {
     /// Must match the data members' synod.lease_time and synod.failover_timeout, since the
     /// witness runs failure detection when it is the leader.
     pub lease: LeaseConfig,
-    /// Plaintext or mutual TLS, as the data members use.
+    /// Plaintext or mutual TLS, with or without the cluster secret, as the data members use.
     pub transport: Transport,
+    /// Serve off loopback without TLS or a cluster secret.
+    pub allow_insecure: bool,
+    /// File the cluster secret came from, re-read on SIGHUP for a rotation.
+    pub secret_file: Option<PathBuf>,
 }
 
 /// Runs the witness until `shutdown` completes. `log` receives one line per notable event.
@@ -66,6 +70,7 @@ pub async fn run(
     config.http_listen = options.http;
     config.lease = options.lease;
     config.transport = options.transport.clone();
+    config.allow_insecure = options.allow_insecure;
     let node = SynodNode::start(config)
         .await
         .map_err(|e| format!("cannot start: {e}"))?;
@@ -83,11 +88,31 @@ pub async fn run(
     tokio::pin!(shutdown);
     let result = tokio::select! {
         result = serve(&node, &me, &options.seeds, &options.transport, &log) => result,
+        () = reload_secret_on_sighup(&node, options.secret_file.as_deref(), &log) => Ok(()),
         () = &mut shutdown => Ok(()),
     };
     log("witness shutting down".into());
     let stopped = node.shutdown().await.map_err(|e| format!("shutdown: {e}"));
     result.and(stopped)
+}
+
+/// Re-reads the cluster secret file on every SIGHUP; a file that cannot be used keeps the
+/// previous secret in force. Never completes.
+async fn reload_secret_on_sighup(node: &SynodNode, file: Option<&Path>, log: &impl Fn(String)) {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Some(file), Ok(mut hangup)) = (file, signal(SignalKind::hangup())) else {
+        return std::future::pending().await;
+    };
+    while hangup.recv().await.is_some() {
+        match ClusterSecret::from_file(file) {
+            Ok(secret) => {
+                node.set_cluster_secret(Some(secret));
+                log("reloaded the cluster secret".into());
+            }
+            Err(e) => log(format!("{e}; keeping the previous cluster secret")),
+        }
+    }
+    std::future::pending().await
 }
 
 /// Joins if needed, then reports Raft role changes until cancelled.
@@ -235,7 +260,7 @@ async fn add_member(seed: &str, me: &Member, transport: &Transport) -> Result<()
     let request = pb::AddMemberRequest {
         member: Some(me.clone().into()),
     };
-    AdminServiceClient::new(channel)
+    AdminServiceClient::new(transport.authenticated(channel))
         .add_member(request)
         .await
         .map(|_| ())
@@ -345,6 +370,8 @@ mod tests {
             lease: fast_lease(),
             http: None,
             transport: Transport::plaintext(),
+            allow_insecure: false,
+            secret_file: None,
         };
         let (stop, stopped) = oneshot::channel::<()>();
         let lines = Arc::new(Mutex::new(Vec::new()));

@@ -33,6 +33,8 @@ tokio-stream = { version = "0.1", features = ["net"] }
 futures = "0.3"
 libc = "0.2"
 tempfile = "3"
+# HMAC of the cluster secret; already in the tree through tonic's tls-ring.
+ring = "0.17"
 # Test certificates for the mutual TLS tests.
 rcgen = "0.14"
 pgrx-tests = "=0.19.5"

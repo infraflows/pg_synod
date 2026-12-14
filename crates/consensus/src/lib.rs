@@ -20,5 +20,5 @@ pub mod types;
 pub use error::Error;
 pub use node::{CommitProbe, MetricsProbe, NodeConfig, RaftRole, RaftStatus, SynodNode, Timing};
 pub use server::status_response;
-pub use transport::{TlsMaterial, Transport};
+pub use transport::{Channel, ClusterSecret, TlsMaterial, Transport};
 pub use types::{NodeId, Raft, Request, Response, TypeConfig};

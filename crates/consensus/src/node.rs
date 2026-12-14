@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::transport::Channel;
 use cluster::lease::LeaseConfig;
 use cluster::{ClusterState, Command, Member, NodeId as MemberId, Role, TimelineId};
 use openraft::async_runtime::WatchReceiver;
@@ -22,7 +23,6 @@ use protocol::synod::v1::node_service_client::NodeServiceClient;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
-use tonic::transport::Channel;
 
 use crate::codec;
 use crate::error::Error;
@@ -96,8 +96,12 @@ pub struct NodeConfig {
     /// Primary lease and failure detection timing.
     pub lease: LeaseConfig,
     pub timing: Timing,
-    /// Plaintext or mutual TLS, for this node's server and every connection it makes.
+    /// Plaintext or mutual TLS, with or without a cluster secret, for this node's server and
+    /// every connection it makes.
     pub transport: Transport,
+    /// Serve on a non-loopback address without TLS or a cluster secret, letting anyone who can
+    /// reach the port run the cluster. Off by default: such a node refuses to start.
+    pub allow_insecure: bool,
     /// Answers GetCommitPosition while this node is the primary; `None` on a witness.
     pub commit_probe: Option<CommitProbe>,
     /// Where to serve the HTTP health endpoints (see the `http` module); `None` serves none.
@@ -146,6 +150,7 @@ impl NodeConfig {
             lease: LeaseConfig::default(),
             timing: Timing::default(),
             transport: Transport::plaintext(),
+            allow_insecure: false,
             commit_probe: None,
             http_listen: None,
             extra_metrics: None,
@@ -229,6 +234,18 @@ impl SynodNode {
     /// Opens storage, starts the Raft core and serves `raft.v1` and `synod.v1` on the
     /// configured address.
     pub async fn start(config: NodeConfig) -> Result<Self, Error> {
+        if !config.allow_insecure
+            && !config.listen_addr.ip().is_loopback()
+            && !config.transport.is_tls()
+            && !config.transport.has_secret()
+        {
+            return Err(Error::Invalid(format!(
+                "refusing to serve group communication on {} without mutual TLS or a cluster \
+                 secret: anyone who can reach it could take over the cluster. Configure one, \
+                 listen on a loopback address, or explicitly allow insecure operation",
+                config.listen_addr
+            )));
+        }
         let listener = TcpListener::bind(config.listen_addr).await?;
         let local_addr = listener.local_addr()?;
         let http = match config.http_listen {
@@ -356,6 +373,16 @@ impl SynodNode {
         self.http_addr
     }
 
+    /// Replaces the cluster secret this node signs its calls with and requires of incoming
+    /// ones, e.g. after its file was edited for a rotation.
+    pub fn set_cluster_secret(&self, secret: Option<crate::ClusterSecret>) {
+        self.inner.transport.set_secret(secret);
+    }
+
+    pub fn has_cluster_secret(&self) -> bool {
+        self.inner.transport.has_secret()
+    }
+
     /// Whether this node holds the primary lease: it is the cluster's primary and the leader
     /// renewed its lease recently, or it became primary less than one lease ago.
     pub fn lease_valid(&self) -> bool {
@@ -450,7 +477,7 @@ impl Inner {
             .map_err(Error::Invalid)?
             .connect_timeout(Duration::from_secs(1))
             .timeout(RPC_TIMEOUT);
-        let channel = endpoint.connect_lazy();
+        let channel = self.transport.authenticated(endpoint.connect_lazy());
         channels.insert(addr.to_owned(), channel.clone());
         Ok(channel)
     }

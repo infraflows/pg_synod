@@ -194,7 +194,7 @@ bin/
 | 模块 | 内容 |
 |---|---|
 | `lib.rs` | `_PG_init`：要求通过 `shared_preload_libraries` 加载，注册设置、保留 `synod` 前缀、申请共享内存、安装隔离 hook、注册后台进程、执行安全启动 |
-| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`；`synod.callback`、`synod.callback_timeout` |
+| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.auth_secret_file`、`synod.allow_insecure`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`；`synod.callback`、`synod.callback_timeout` |
 | `worker.rs` | pg_synod 后台进程：在 ConsistentState 启动（备库上也运行），连接 `synod.database` 以执行 SQL；设置了 `synod.node_id` 时在 tokio 运行时上运行 Raft 节点（运行时线程屏蔽全部信号，不调用 PG），每个周期跑一次控制器循环 |
 | `control.rs` | 控制器循环：组装 `LocalObservation`，调用 `cluster::Controller`，执行动作（写 managed.conf 并 reload、promote、写任期标记、维护复制槽、隔离、关机、请求 rewind、提议命令）；managed.conf 写入后迟迟不生效时说明原因 |
 | `spi.rs` | 后台进程执行的 SQL。全部走只读 SPI：可写路径会分配事务 ID，在备库上直接报错，在主库上会让每个周期都产生一条提交并等待同步备库 |
@@ -253,10 +253,11 @@ synodctl status --address 10.0.0.2:7432 --json
 
 ```bash
 synodctl witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
-  --data-dir /var/lib/synod-witness --seed 10.0.0.1:7432
+  --data-dir /var/lib/synod-witness --seed 10.0.0.1:7432 \
+  --auth-secret-file /etc/synod/cluster.secret
 ```
 
-首次启动通过 `--seed` 以 Witness 角色入组；之后的启动从自己的 Raft 状态认出已是成员（若状态机还在重放日志，就等它追上），不再入组。用同一个 ID 和空数据目录再次入组会被拒绝，因为 Raft 节点 ID 不能复用。witness 保存 Raft 日志、参与投票，也可能当选 Raft leader 并承担故障检测与选主；它不进同步备库列表，不上报 WAL 位置，不会当选主库，也不需要复制槽。`--lease-time` 和 `--failover-timeout` 要与数据节点的 `synod.lease_time`、`synod.failover_timeout` 一致。运行到 SIGINT 或 SIGTERM 为止，适合交给 systemd 管理。
+首次启动通过 `--seed` 以 Witness 角色入组；之后的启动从自己的 Raft 状态认出已是成员（若状态机还在重放日志，就等它追上），不再入组。用同一个 ID 和空数据目录再次入组会被拒绝，因为 Raft 节点 ID 不能复用。witness 保存 Raft 日志、参与投票，也可能当选 Raft leader 并承担故障检测与选主；它不进同步备库列表，不上报 WAL 位置，不会当选主库，也不需要复制槽。`--lease-time` 和 `--failover-timeout` 要与数据节点的 `synod.lease_time`、`synod.failover_timeout` 一致。运行到 SIGINT 或 SIGTERM 为止，适合交给 systemd 管理；SIGHUP 重新读取密钥文件。安全相关的参数与数据节点一致（见第 8 节的集群密钥和 mTLS）。
 
 实测（两个 PG18 数据节点 + witness）：硬杀主库后，witness 当选 Raft leader，约 9 秒内把另一个数据节点提升为主库。
 
@@ -384,6 +385,20 @@ VIP 有两种做法：
 
 实测：mTLS 集群正常组建、故障转移；不带证书的明文客户端被拒绝（`synodctl status` 退出码 3）。
 
+**集群密钥。** `synod.auth_secret_file` 指向一个密钥文件后，组通信端口上的每个调用都要证明调用方知道密钥，否则返回 `Unauthenticated`。节点间的 Raft、心跳、转发，会话进程到本机的调用，以及 synodctl 和 witness 的调用都包括在内。
+
+- 证明方式：请求头 `synod-auth` 携带调用时的毫秒时间戳和用密钥对时间戳算出的 HMAC-SHA256，服务端用常数时间比较，并要求时间戳与本机时钟相差不超过 2 分钟。密钥本身不在网络上传输，被动监听拿不到它。
+- 局限：没有 TLS 时，请求内容仍可被窃听，截获的请求在 2 分钟窗口内可以被重放。所以密钥只用于证明身份，生产环境建议与 mTLS 一起使用。
+- 文件格式：每行一个密钥，至少 16 字节，空行和 `#` 开头的行被忽略。文件对其他用户不能有任何权限，组最多可读（至多 0640），与 PostgreSQL 对私钥文件的要求一致。相对路径相对于数据目录。文件放在数据目录里时，`synodctl clone` 用 pg_basebackup 复制数据目录会把它一起带到新成员。
+- 轮换：用第一行的密钥签名，用任意一行的密钥都能验证，所以可以不停机轮换。先在所有成员（以及 witness 和 synodctl 用的文件）上把新密钥加为第二行，然后把新密钥移到第一行，最后删掉旧密钥；每一步之后对 PG 执行 `pg_reload_conf()`，对 witness 发送 SIGHUP。重载时文件不可用会保留原来的密钥并给出警告。从无到有地启用密钥也可以靠重载完成，但在所有成员都启用之前，未启用的成员会被已启用的成员拒绝。
+- `synodctl status -D` 从数据目录的配置读取 `synod.auth_secret_file`，也可以用 `--auth-secret-file` 指定；`synodctl witness` 用同样的参数。
+
+**拒绝不安全的监听。** 组通信端口不在回环地址上，又既没有 mTLS 也没有集群密钥时，能连到端口的人就能提交任意命令、接管集群，所以节点拒绝启动组通信（PG 日志中报错，worker 退出后由 postmaster 重试）。确实需要时可以显式设置 `synod.allow_insecure = on`；witness 对应 `--allow-insecure`。监听在 127.0.0.1 等回环地址上的单机测试不受影响。
+
+HTTP 健康端点和 `/metrics` 仍是明文、无认证的只读接口，会暴露成员、角色和复制延迟等拓扑信息。监控系统应该通过它们获取状态，不需要拿到集群密钥；如果拓扑信息也需要保密，用 `synod.http_address` 让它只监听内网或回环地址，或者在前面加一层反向代理。
+
+实测（e2e `auth.sh`）：三个成员和 witness 用密钥组建集群，克隆出的成员自带密钥文件；不带密钥和带错误密钥的 `synodctl status` 都被拒绝（退出码 3）；在 0.0.0.0 上不带保护的 witness 拒绝启动；按上面的步骤轮换密钥后旧密钥被拒绝，之后主库崩溃仍能正常故障转移。
+
 **逻辑复制槽故障转移（PG17+）。** `synod.failover_slots = on` 时，用 `failover = true` 创建的逻辑槽在故障转移后保留：
 
 - 可被选为主库的备库（Online 的 Voter）：managed.conf 设置 `sync_replication_slots = on`、`hot_standby_feedback = on`，并在 primary_conninfo 中补上 `dbname`（取 `synod.database`；conninfo 已指定 dbname 或是 URI 时不补）。
@@ -427,6 +442,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `callbacks.sh` | 回调脚本和 `contrib/callbacks/vip.sh` 搬移 VIP（`ip` 命令用假脚本代替） |
 | `flow-control.sh` | 备库回放落后时限流，滞后保持有界 |
 | `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synodctl` 用管理员证书访问，明文访问被拒 |
+| `auth.sh` | 集群密钥下的组建、克隆带上密钥文件、无密钥或错误密钥被拒、不安全监听被拒、在线轮换后故障转移 |
 
 `lib.sh` 提供公共函数。端口从 `E2E_PORT_BASE`（默认 25400）起分配，测试依次运行。失败的测试保留工作目录（`E2E_KEEP=1` 时通过的也保留），并在失败步骤前后打印各节点日志的末尾。CI 的 `postgres` job 在 `make pg-check` 之后对同一版本执行 `make e2e`，失败时把工作目录作为 artifact 上传。
 
@@ -448,7 +464,7 @@ macOS 注意：如果 PATH 中 Homebrew 的 GNU binutils（`ar`、`ranlib`）排
 | `codec.rs` | 编码分层：openraft 自身的结构用 postcard，pg_synod 的类型（`Command`、`ClusterState`）以 JSON 嵌入其中，见第 10 节 |
 | `http.rs` | HTTP 健康端点：一个连接处理一个请求，只支持 GET 和 HEAD，见第 8 节 |
 | `metrics.rs` | `/metrics` 的 Prometheus 指标；嵌入方通过 `NodeConfig.extra_metrics`（`MetricsProbe`）追加自己的指标 |
-| `transport.rs` | `Transport`：明文或双向 TLS，统一构造服务端 TLS 配置和到成员的 `Endpoint` |
+| `transport.rs` | `Transport`：明文或双向 TLS，可附加集群密钥；统一构造服务端 TLS 配置、到成员的 `Endpoint`，以及在每个调用上附加和校验密钥证明的拦截器。`ClusterSecret` 读取并检查密钥文件，重载时所有通道和服务端共享同一份密钥 |
 | `network.rs` | 出站 `raft.v1` RPC：AppendEntries、Vote、PreVote、FullSnapshot、TransferLeader；openraft 消息以 postcard 编码放进 payload；连接惰性建立，按 `RPCOption` 设置超时，连接失败报告为 Unreachable 以便 openraft 退避 |
 | `server.rs` | 入站 `raft.v1.RaftService`（校验协议版本和目标节点 ID）、`synod.v1.AdminService`、`synod.v1.NodeService`（Heartbeat、Propose、GetCommitPosition） |
 | `node.rs` | `SynodNode`：启动存储、Raft 与 gRPC 服务；`bootstrap`、`propose`、`add_member`、`remove_member`、`set_role`、`set_local_status`、`lease_valid`；非 leader 收到写请求时转发给 leader，leader 未知时重试 10 秒。到其他成员的 gRPC channel 按地址缓存复用，避免每次调用都做 TCP 和 TLS 握手。`NodeConfig.commit_probe` 由嵌入方提供主库的提交位置 |
@@ -475,6 +491,7 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 - 滚动升级测试（用 `NodeConfig.software_level` 模拟新旧版本）：逐个重启成员到新版本，集群级别不变；最后一个升级后 leader 提升级别；之后旧版本既不能重启也不能加入；
 - 存储格式测试：新文件写入格式版本，较新的格式和没有版本的旧文件被拒绝；
 - mTLS 测试（rcgen 现场生成 CA 与证书）：成员之间经 TLS 复制、转发与加成员；明文客户端、不带证书的客户端、其他 CA 签发证书的客户端均被拒绝；
+- 集群密钥测试：成员之间带证明复制、转发与加成员；无证明、错误密钥被拒；在线轮换（先两个都接受、再只接受新密钥）后成员之间仍能通信；非回环地址上无保护的节点拒绝启动，加密钥或显式允许后可以启动。单元测试覆盖证明的格式、时间窗口、篡改时间戳、轮换和文件权限检查；
 - pg_test 在 PG 内调用 `synod.bootstrap()` 组成单节点集群（控制器循环同时运行）。
 
 ## 10. 升级与兼容
@@ -534,6 +551,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听 |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

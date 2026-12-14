@@ -39,10 +39,21 @@ pub(crate) async fn serve(
     if let Some(tls) = inner.transport.server_tls() {
         builder = builder.tls_config(tls)?;
     }
+    // Every service checks the cluster secret, when there is one, before anything else.
+    let verifier = inner.transport.verifier();
     builder
-        .add_service(RaftServiceServer::new(RaftServer(inner.clone())))
-        .add_service(AdminServiceServer::new(AdminServer(inner.clone())))
-        .add_service(NodeServiceServer::new(NodeServer(inner)))
+        .add_service(RaftServiceServer::with_interceptor(
+            RaftServer(inner.clone()),
+            verifier.clone(),
+        ))
+        .add_service(AdminServiceServer::with_interceptor(
+            AdminServer(inner.clone()),
+            verifier.clone(),
+        ))
+        .add_service(NodeServiceServer::with_interceptor(
+            NodeServer(inner),
+            verifier,
+        ))
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await
 }

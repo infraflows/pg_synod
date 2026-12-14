@@ -54,6 +54,9 @@ pub extern "C-unwind" fn pg_synod_worker_main(_arg: pg_sys::Datum) {
             // SAFETY: background workers must reload the configuration file themselves.
             unsafe { pg_sys::ProcessConfigFile(pg_sys::GucContext::PGC_SIGHUP) };
             warn_on_invalid_settings();
+            if let Some(raft) = &raft {
+                reload_cluster_secret(&raft.node);
+            }
         }
     }
     if let Some(mut raft) = raft {
@@ -102,6 +105,7 @@ impl RaftNode {
         config.advertise_addr = Some(address.clone());
         config.lease = guc::lease_config();
         config.transport = guc::transport().unwrap_or_else(|e| error!("pg_synod: {e}"));
+        config.allow_insecure = guc::ALLOW_INSECURE.get();
         config.commit_probe = Some(read::commit_probe());
         config.http_listen = guc::http_address();
         config.extra_metrics = Some(consensus::MetricsProbe::new(extension_metrics));
@@ -198,6 +202,27 @@ fn tick(raft: Option<&mut RaftNode>) {
 
 fn tick_interval() -> Duration {
     Duration::from_millis(u64::try_from(guc::TICK_INTERVAL_MS.get()).unwrap_or(500))
+}
+
+/// Re-reads synod.auth_secret_file, e.g. during a rotation. A file that cannot be used keeps
+/// the previous secret in force.
+fn reload_cluster_secret(node: &SynodNode) {
+    match guc::cluster_secret() {
+        Ok(secret) => {
+            let (before, after) = (node.has_cluster_secret(), secret.is_some());
+            node.set_cluster_secret(secret);
+            match (before, after) {
+                (false, true) => {
+                    log!("pg_synod: group communication now requires the cluster secret")
+                }
+                (true, false) => {
+                    warning!("pg_synod: group communication no longer requires a cluster secret")
+                }
+                _ => {}
+            }
+        }
+        Err(e) => warning!("pg_synod: {e}; keeping the previous cluster secret"),
+    }
 }
 
 fn warn_on_invalid_settings() {

@@ -148,6 +148,7 @@ init_primary() {
         member_conf "$n"
         for line in "$@"; do echo "$line"; done
     } >>"$d/postgresql.conf"
+    if declare -F before_start >/dev/null; then before_start "$n"; fi
     start_pg "$n"
     NODES="$NODES $n"
     q "$n" "CREATE EXTENSION pg_synod" >/dev/null
@@ -178,6 +179,7 @@ start_witness() {
     "$SYNODCTL" witness --node-id 9 --node-name witness --listen "$(raft_addr 9)" \
         --http "127.0.0.1:$(http_port 9)" --data-dir "$WORK/w" --seed "$(raft_addr 1)" "$@" \
         >"$WORK/witness.log" 2>&1 &
+    WITNESS_PID=$!
     CHILD_PIDS="$CHILD_PIDS $!"
 }
 

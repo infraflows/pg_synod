@@ -14,7 +14,7 @@ mod preflight;
 mod status;
 mod witness;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -34,15 +34,17 @@ commands:
               the server and run SELECT synod.join()
   witness --node-id <id> --node-name <name> --listen <host:port> --data-dir <dir>
           [--advertise <host:port>] [--seed <host:port>]... [--http <host:port>]
-          [--lease-time <ms>] [--failover-timeout <ms>] [TLS]
+          [--lease-time <ms>] [--failover-timeout <ms>] [--allow-insecure] [SECURITY]
               run a vote-only Raft member without PostgreSQL until SIGINT/SIGTERM; joins
               through a seed on its first start. Lease and failover timing must match the
-              data members' synod.lease_time and synod.failover_timeout
-  status [--address <host:port> | -D <pgdata>] [--json] [TLS]
+              data members' synod.lease_time and synod.failover_timeout. Off loopback it
+              needs TLS or a cluster secret unless --allow-insecure is given; SIGHUP
+              re-reads the secret file
+  status [--address <host:port> | -D <pgdata>] [--json] [SECURITY]
               show cluster status as seen by the member at host:port, or by the one
               whose synod.local_address is set in pgdata (default $PGDATA); exit code
               0 healthy, 1 degraded, 2 bad usage, 3 unreachable
-  conninfo [--address <host:port> | -D <pgdata>] [TLS]
+  conninfo [--address <host:port> | -D <pgdata>] [SECURITY]
            [--target primary|standby|prefer-standby|any] [--dbname <db>] [--user <user>]
            [--connect-timeout <s>] [--load-balance] [--uri] [--zone <zone>]
               print a multi-host libpq connection string over the data members, with
@@ -50,9 +52,10 @@ commands:
               (default 3, 0 for none); --load-balance adds load_balance_hosts=random
               (libpq 16+); --zone tries members in the client's zone first
 
-TLS: --tls-ca <file> --tls-cert <file> --tls-key <file>
-              mutual TLS with the cluster; with -D, synod.tls_* are read from pgdata
-              when these are not given";
+SECURITY: [--tls-ca <file> --tls-cert <file> --tls-key <file>] [--auth-secret-file <file>]
+              mutual TLS with the cluster, and the cluster secret file; with -D,
+              synod.tls_* and synod.auth_secret_file are read from pgdata for what
+              these do not give";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -204,46 +207,59 @@ fn clone_command(args: &[String]) -> ExitCode {
     }
 }
 
-/// `--tls-ca`, `--tls-cert` and `--tls-key`, when given.
+/// `--tls-ca`, `--tls-cert`, `--tls-key` and `--auth-secret-file`, when given.
 #[derive(Default)]
-struct TlsFlags {
+struct SecurityFlags {
     ca: Option<PathBuf>,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
+    secret: Option<PathBuf>,
 }
 
-impl TlsFlags {
-    /// Takes `arg` if it is a TLS flag; returns whether it did.
+impl SecurityFlags {
+    const NAMES: [&str; 4] = ["--tls-ca", "--tls-cert", "--tls-key", "--auth-secret-file"];
+
+    /// Takes `arg` if it is a security flag; returns whether it did.
     fn take(&mut self, arg: &str, value: &str) -> bool {
         let slot = match arg {
             "--tls-ca" => &mut self.ca,
             "--tls-cert" => &mut self.cert,
             "--tls-key" => &mut self.key,
+            "--auth-secret-file" => &mut self.secret,
             _ => return false,
         };
         *slot = Some(value.into());
         true
     }
 
-    fn given(&self) -> bool {
-        self.ca.is_some() || self.cert.is_some() || self.key.is_some()
-    }
-
-    fn transport(&self) -> Result<consensus::Transport, String> {
-        consensus::Transport::from_files(
-            self.ca.as_deref(),
-            self.cert.as_deref(),
-            self.key.as_deref(),
-        )
+    /// The transport the flags describe. TLS flags and the secret flag each win over what the
+    /// configuration in `pgdata`, when given, sets for its member.
+    fn transport(&self, pgdata: Option<&Path>) -> Result<consensus::Transport, String> {
+        let tls_given = self.ca.is_some() || self.cert.is_some() || self.key.is_some();
+        let tls = match pgdata {
+            Some(pgdata) if !tls_given => status::tls_from_config(pgdata)?,
+            _ => consensus::Transport::from_files(
+                self.ca.as_deref(),
+                self.cert.as_deref(),
+                self.key.as_deref(),
+            )?,
+        };
+        let secret = match (&self.secret, pgdata) {
+            (Some(file), _) => Some(consensus::ClusterSecret::from_file(file)?),
+            (None, Some(pgdata)) => status::secret_from_config(pgdata)?,
+            (None, None) => None,
+        };
+        Ok(tls.with_secret(secret))
     }
 }
 
 /// How to reach a member: `--address`, or `-D` (default $PGDATA) naming a data directory whose
-/// configuration has synod.local_address and the synod.tls_* files, plus TLS flags.
+/// configuration has synod.local_address, the synod.tls_* files and synod.auth_secret_file,
+/// plus security flags.
 struct Contact {
     address: Option<String>,
     pgdata: Option<PathBuf>,
-    tls: TlsFlags,
+    security: SecurityFlags,
 }
 
 impl Contact {
@@ -251,7 +267,7 @@ impl Contact {
         Contact {
             address: None,
             pgdata: std::env::var_os("PGDATA").map(PathBuf::from),
-            tls: TlsFlags::default(),
+            security: SecurityFlags::default(),
         }
     }
 
@@ -260,16 +276,13 @@ impl Contact {
         match arg {
             "--address" => self.address = Some(value.to_owned()),
             "-D" | "--pgdata" => self.pgdata = Some(value.into()),
-            _ => return self.tls.take(arg, value),
+            _ => return self.security.take(arg, value),
         }
         true
     }
 
     fn takes_value(arg: &str) -> bool {
-        matches!(
-            arg,
-            "--address" | "-D" | "--pgdata" | "--tls-ca" | "--tls-cert" | "--tls-key"
-        )
+        matches!(arg, "--address" | "-D" | "--pgdata") || SecurityFlags::NAMES.contains(&arg)
     }
 
     /// The member's status; on failure prints why and returns the exit code to use.
@@ -278,12 +291,11 @@ impl Contact {
             eprintln!("synodctl {command}: {e}");
             ExitCode::from(code)
         };
-        // TLS flags win; otherwise a data directory names the files its member uses.
-        let transport = match (&self.pgdata, self.tls.given()) {
-            (Some(pgdata), false) => status::transport_from_config(pgdata),
-            _ => self.tls.transport(),
-        }
-        .map_err(|e| fail(&e, 2))?;
+        // Flags win; otherwise a data directory names the files its member uses.
+        let transport = self
+            .security
+            .transport(self.pgdata.as_deref())
+            .map_err(|e| fail(&e, 2))?;
         let address = match (&self.address, &self.pgdata) {
             (Some(address), _) => address.clone(),
             (None, Some(pgdata)) => status::address_from_config(pgdata)
@@ -408,9 +420,14 @@ fn witness_command(args: &[String]) -> ExitCode {
     let mut http = None;
     let mut seeds = Vec::new();
     let mut lease = cluster::lease::LeaseConfig::default();
-    let mut tls = TlsFlags::default();
+    let mut security = SecurityFlags::default();
+    let mut allow_insecure = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if arg == "--allow-insecure" {
+            allow_insecure = true;
+            continue;
+        }
         let Some(value) = args.next() else {
             return usage_error(&format!("{arg} needs a value"));
         };
@@ -444,7 +461,7 @@ fn witness_command(args: &[String]) -> ExitCode {
                 Ok(ms) => lease.failover_timeout_ms = ms,
                 Err(e) => return usage_error(&e),
             },
-            flag if tls.take(flag, value) => {}
+            flag if security.take(flag, value) => {}
             other => return usage_error(&format!("unknown option {other}")),
         }
     }
@@ -453,7 +470,7 @@ fn witness_command(args: &[String]) -> ExitCode {
     else {
         return usage_error("--node-id, --node-name, --listen and --data-dir are required");
     };
-    let transport = match tls.transport() {
+    let transport = match security.transport(None) {
         Ok(transport) => transport,
         Err(e) => return usage_error(&e),
     };
@@ -467,6 +484,8 @@ fn witness_command(args: &[String]) -> ExitCode {
         seeds,
         lease,
         transport,
+        allow_insecure,
+        secret_file: security.secret,
     };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,

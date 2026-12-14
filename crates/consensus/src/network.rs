@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use crate::transport::Channel;
 use openraft::error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
@@ -14,7 +15,6 @@ use openraft::{AnyError, BasicNode, OptionalSend};
 use protocol::PROTOCOL_VERSION;
 use protocol::raft::v1 as pb;
 use protocol::raft::v1::raft_service_client::RaftServiceClient;
-use tonic::transport::Channel;
 
 use crate::codec::{self, AppendReply};
 use crate::transport::Transport;
@@ -96,7 +96,8 @@ impl PeerClient {
                 .endpoint(&self.addr)
                 .map_err(|e| CallError::Unreachable(AnyError::error(e)))?
                 .connect_timeout(CONNECT_TIMEOUT);
-            self.client = Some(RaftServiceClient::new(endpoint.connect_lazy()));
+            let channel = self.transport.authenticated(endpoint.connect_lazy());
+            self.client = Some(RaftServiceClient::new(channel));
         }
         Ok(self.client.clone().expect("client was just set"))
     }

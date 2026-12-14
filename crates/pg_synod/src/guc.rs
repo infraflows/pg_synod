@@ -77,6 +77,12 @@ pub static TLS_CA_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CStrin
 pub static TLS_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 pub static TLS_KEY_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
+/// File holding the cluster secret every group communication call must prove; empty for none.
+pub static AUTH_SECRET_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Whether group communication may listen off loopback without TLS or a cluster secret.
+pub static ALLOW_INSECURE: GucSetting<bool> = GucSetting::<bool>::new(false);
+
 /// Interval between two worker cycles, in milliseconds.
 pub static TICK_INTERVAL_MS: GucSetting<i32> = GucSetting::<i32>::new(500);
 
@@ -167,6 +173,22 @@ pub fn register() {
             GucFlags::default(),
         );
     }
+    GucRegistry::define_string_guc(
+        c"synod.auth_secret_file",
+        c"File with the cluster secret that every group communication call must prove.",
+        c"One secret of at least 16 bytes per line, the same on every member and for synodctl; calls are signed with the first and accepted with any, so a secret can be rotated by reloading. The file must not be readable by others (at most 0640). Relative paths are taken from the data directory.",
+        &AUTH_SECRET_FILE,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_bool_guc(
+        c"synod.allow_insecure",
+        c"Lets group communication listen off loopback without mutual TLS or a cluster secret.",
+        c"Without either, anyone who can reach synod.local_address can take over the cluster, so pg_synod refuses to start group communication there unless this is on.",
+        &ALLOW_INSECURE,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
     GucRegistry::define_string_guc(
         c"synod.zone",
         c"Zone (data center, availability zone) of this node, recorded when it joins.",
@@ -376,8 +398,19 @@ pub fn replication_conninfo() -> String {
     string(&REPLICATION_CONNINFO)
 }
 
-/// Plaintext or mutual TLS, from the synod.tls_* settings; relative paths are taken from the
-/// data directory.
+/// The cluster secret from synod.auth_secret_file; `None` when it is not set.
+pub fn cluster_secret() -> Result<Option<consensus::ClusterSecret>, String> {
+    let file = string(&AUTH_SECRET_FILE);
+    if file.is_empty() {
+        return Ok(None);
+    }
+    consensus::ClusterSecret::from_file(&crate::files::data_dir().join(file))
+        .map(Some)
+        .map_err(|e| format!("synod.auth_secret_file: {e}"))
+}
+
+/// Plaintext or mutual TLS from the synod.tls_* settings, with the cluster secret from
+/// synod.auth_secret_file; relative paths are taken from the data directory.
 pub fn transport() -> Result<consensus::Transport, String> {
     let path = |setting: &GucSetting<Option<CString>>| {
         let value = string(setting);
@@ -388,8 +421,10 @@ pub fn transport() -> Result<consensus::Transport, String> {
         path(&TLS_CERT_FILE),
         path(&TLS_KEY_FILE),
     );
-    consensus::Transport::from_files(ca.as_deref(), cert.as_deref(), key.as_deref())
-        .map_err(|e| format!("synod.tls_*: {e}"))
+    let transport =
+        consensus::Transport::from_files(ca.as_deref(), cert.as_deref(), key.as_deref())
+            .map_err(|e| format!("synod.tls_*: {e}"))?;
+    Ok(transport.with_secret(cluster_secret()?))
 }
 
 pub fn flow_config() -> cluster::flow::FlowConfig {
