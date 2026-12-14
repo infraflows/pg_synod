@@ -526,6 +526,8 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 
 还发现一个可用性问题：被隔开的成员一直选举失败，Raft 任期越涨越高（实测从 1 涨到 13），恢复连通后它凭更高的任期把健康的 leader 拉下台；新一轮选举期间主库的租约没能续上，主库隔离自己，引发了一次不必要的故障转移。现在 Raft 开启了 pre-vote（openraft 的 `enable_pre_vote`，网络层早已实现 `PreVote` RPC）：成员先询问其他成员是否会投票给它，确认能赢才增加任期，所以被隔开的成员回来时不会扰动集群。
 
+e2e 的 auth 场景还暴露了一个时机相关的问题：主库被立即杀掉时，备库可能只收到一条 WAL 记录的前半段（实测两个备库都停在 0/4002000 的页边界上）。胜者在 promote 之前要等 replay 追上收到的位置，而那半条记录永远补不齐，于是一直不 promote；30 s 后新的任期接替，新胜者又卡在同样的地方。现在 pg_synod 观察 replay 是否在推进：wal_receiver 已停止、replay 位置 2 s 没有变化时（`replay_stalled`），剩下的部分视为不完整的尾部，直接 promote，PostgreSQL 在结束恢复时会丢弃它。
+
 **CI 与版本矩阵。** `.github/workflows/ci.yml` 有两个 job：`rust`（buf lint、rustfmt、workspace 的 clippy 和测试）和 `postgres`（PG15 到 18 各一个，执行 `make pg-check` 和 `make e2e`）。pgrx 编译的 PG 用 actions/cache 缓存。仓库目前还没有远程，工作流还没有在 GitHub 上实际运行过，本机也没有 Docker，所以 Linux 上的构建尚未验证；这四个版本的矩阵已在 macOS 上本地跑通（`make matrix`）。
 
 版本相关的功能也在真实集群上分别验证过：PG17 上逻辑槽故障转移的完整流程（同步、持久化、故障转移后保留、旧主库重新入组后清理残留槽并重新同步）与 PG18 一致；PG16 上开启 `synod.failover_slots` 只给出警告，不写入它不认识的设置，故障转移和 rewind 后重新入组正常。

@@ -21,6 +21,9 @@ const PROPOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const SQL_VERSION_CHECK: Duration = Duration::from_secs(60);
 /// How long managed.conf may be written yet not in effect before the worker explains why.
 const CONF_EFFECT_GRACE: Duration = Duration::from_secs(5);
+/// How long replay must stand still, with the wal_receiver stopped, for the rest of the
+/// received WAL to count as an incomplete record.
+const REPLAY_STALL: Duration = Duration::from_secs(2);
 /// How often a standby looks for leftover replication slots.
 const SLOT_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
@@ -41,6 +44,8 @@ pub struct ControlLoop {
     streamed_at: Instant,
     /// When this node last looked for leftover slots as a standby.
     slot_sweep_at: Instant,
+    /// The replay position last seen and since when it has not moved.
+    replay_seen: (cluster::Lsn, Instant),
     /// Whether this server accepts each cluster setting value checked so far.
     setting_checks: BTreeMap<(String, String), bool>,
     /// When the extension's SQL version was last compared with this library's.
@@ -65,6 +70,7 @@ impl ControlLoop {
             flow: cluster::flow::FlowControl::default(),
             streamed_at: Instant::now(),
             slot_sweep_at: Instant::now(),
+            replay_seen: (cluster::Lsn(0), Instant::now()),
             setting_checks: BTreeMap::new(),
             sql_version_checked: None,
             sql_version_reported: None,
@@ -150,6 +156,9 @@ impl ControlLoop {
         if obs.wal_receiver_streaming || !obs.in_recovery {
             self.streamed_at = Instant::now();
         }
+        if self.replay_seen.0 != obs.replay_lsn {
+            self.replay_seen = (obs.replay_lsn, Instant::now());
+        }
         let local = LocalObservation {
             in_recovery: obs.in_recovery,
             position: obs.position,
@@ -169,6 +178,8 @@ impl ControlLoop {
             not_streaming_for: self.streamed_at.elapsed(),
             rejected_settings: self.rejected_settings(&state),
             restarted_for: files::restarted_for(&self.data_dir),
+            replay_stalled: !obs.wal_receiver_streaming
+                && self.replay_seen.1.elapsed() >= REPLAY_STALL,
         };
 
         self.controller.set_failover_slots(guc::failover_slots());

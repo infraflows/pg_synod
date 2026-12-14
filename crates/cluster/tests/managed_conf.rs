@@ -66,6 +66,7 @@ fn observation(in_recovery: bool) -> LocalObservation {
         not_streaming_for: Duration::ZERO,
         rejected_settings: BTreeSet::new(),
         restarted_for: None,
+        replay_stalled: false,
     }
 }
 

@@ -175,6 +175,10 @@ pub struct LocalObservation {
     pub rejected_settings: BTreeSet<String>,
     /// The rolling restart this server last shut down for, from its marker file.
     pub restarted_for: Option<u64>,
+    /// Whether replay has not moved for a while with the wal_receiver stopped: what is left
+    /// between it and `position` is the incomplete tail of a record that will never arrive,
+    /// as when the primary died mid-record.
+    pub replay_stalled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -397,7 +401,9 @@ impl Controller {
             if !conf_applied(obs, &desired) {
                 return vec![slots, Action::WriteManagedConf(desired)];
             }
-            if obs.replay_lsn < obs.position.lsn {
+            // Replay what was received first, unless what is left is an incomplete record that
+            // will never be: promotion drops that tail.
+            if obs.replay_lsn < obs.position.lsn && !obs.replay_stalled {
                 return vec![slots];
             }
             return vec![slots, Action::Promote];
@@ -647,6 +653,7 @@ mod tests {
             not_streaming_for: Duration::ZERO,
             rejected_settings: BTreeSet::new(),
             restarted_for: None,
+            replay_stalled: false,
         }
     }
 
@@ -1275,6 +1282,12 @@ mod tests {
             matches!(waiting.as_slice(), [Action::ReconcileSlots(_)]),
             "wait for replay"
         );
+        // Unless replay stalled on an incomplete record that will never arrive.
+        let stalled = LocalObservation {
+            replay_stalled: true,
+            ..obs.clone()
+        };
+        assert!(c.plan(&s, &stalled).contains(&Action::Promote));
         obs.replay_lsn = Lsn(100);
         let slots: BTreeSet<String> = ["synod_pg_1".into(), "synod_pg_3".into()].into();
         assert_eq!(

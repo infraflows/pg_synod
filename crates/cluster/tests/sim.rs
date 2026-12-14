@@ -407,6 +407,7 @@ impl World {
             not_streaming_for: std::time::Duration::ZERO,
             rejected_settings: Default::default(),
             restarted_for: None,
+            replay_stalled: false,
         };
         for action in self.controllers[p].plan(&self.brain, &obs) {
             match action {
