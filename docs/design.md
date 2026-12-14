@@ -572,8 +572,6 @@ macOS 注意：如果 PATH 中 Homebrew 的 GNU binutils（`ar`、`ranlib`）排
 | `node.rs` | `SynodNode`：启动存储、Raft 与 gRPC 服务；`bootstrap`、`propose`、`add_member`、`remove_member`、`set_role`、`set_local_status`、`lease_valid`；非 leader 收到写请求时转发给 leader，leader 未知时重试 10 秒。到其他成员的 gRPC channel 按地址缓存复用，避免每次调用都做 TCP 和 TLS 握手。`NodeConfig.commit_probe` 由嵌入方提供主库的提交位置 |
 | `liveness.rs` | 心跳、主库租约与 leader 职责，见下文 |
 
-e2e 的 auth 场景还暴露了一个时机相关的问题：主库被立即杀掉时，备库可能只收到一条 WAL 记录的前半段（实测两个备库都停在 0/4002000 的页边界上）。胜者在 promote 之前要等 replay 追上收到的位置，而那半条记录永远补不齐，于是一直不 promote；30 s 后新的任期接替，新胜者又卡在同样的地方。现在 pg_synod 观察 replay 是否在推进：wal_receiver 已停止、replay 位置 2 s 没有变化时（`replay_stalled`），剩下的部分视为不完整的尾部，直接 promote，PostgreSQL 在结束恢复时会丢弃它。
-
 成员变更同时维护两份成员关系：`ClusterState.members`（PG 层角色）与 openraft membership（谁参与投票）。Voter 和 Witness 是 Raft 投票成员，Learner 只接收日志。加成员时先按状态机规则预检，再 `add_learner`（阻塞到追上日志），然后提交 `AddMember`，失败时回滚 Raft 成员；投票角色再提升为 voter。
 
 **心跳与租约。** 每个成员每 500 ms 把 PG 状态发给 leader。发送方是主库、且没有进行中的主库更替时，leader 先用一轮 ReadIndex 确认自己仍是 leader，再续租；主库以自己发出心跳的时刻起算租约（默认 3 s）。新任主库在每个任期开始时有一个租约时长的宽限期。

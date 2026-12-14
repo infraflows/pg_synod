@@ -410,7 +410,6 @@ impl World {
             restarted_for: None,
             replay_stalled: false,
         };
-            replay_stalled: false,
         for action in self.controllers[p].plan(&self.brain, &obs) {
             match action {
                 Action::WriteManagedConf(conf) => {

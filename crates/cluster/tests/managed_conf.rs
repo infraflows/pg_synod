@@ -69,7 +69,6 @@ fn observation(in_recovery: bool) -> LocalObservation {
         restarted_for: None,
         replay_stalled: false,
     }
-        replay_stalled: false,
 }
 
 /// The managed.conf member `id` writes first.

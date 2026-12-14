@@ -730,7 +730,6 @@ mod tests {
     }
 
     fn follow_pg1(name: &str) -> ManagedConf {
-            replay_stalled: false,
         ManagedConf {
             primary_conninfo: Some(format!(
                 "host=10.0.0.1 port=5432 user=replicator application_name='{name}'"
@@ -1228,7 +1227,6 @@ mod tests {
                 term: Term(2),
                 target: NodeId(2),
             })
-            replay_stalled: false,
             .unwrap();
         assert_eq!(
             Controller::new(NodeId(1)).plan(&switching, &obs),
@@ -1474,9 +1472,3 @@ mod tests {
         );
     }
 }
-        // Unless replay stalled on an incomplete record that will never arrive.
-        let stalled = LocalObservation {
-            replay_stalled: true,
-            ..obs.clone()
-        };
-        assert!(c.plan(&s, &stalled).contains(&Action::Promote));
