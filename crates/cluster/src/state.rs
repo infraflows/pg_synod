@@ -393,6 +393,28 @@ impl ClusterState {
         (self.cluster_id.is_some() && supported > self.level()).then_some(supported)
     }
 
+    /// The order a rolling restart of `members` takes: the standbys by id, then the primary.
+    pub fn restart_order(&self, members: &[NodeId]) -> Result<Vec<NodeId>, ApplyError> {
+        let mut wanted = std::collections::BTreeSet::new();
+        for id in members {
+            if !self.member(*id)?.role.has_data() {
+                return Err(ApplyError::NotDataMember(*id));
+            }
+            wanted.insert(*id);
+        }
+        let primary = self.primary();
+        let mut order: Vec<NodeId> = wanted
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != primary)
+            .collect();
+        order.extend(primary.filter(|p| wanted.contains(p)));
+        if order.is_empty() {
+            return Err(ApplyError::NothingToRestart);
+        }
+        Ok(order)
+    }
+
     fn restart_mut(&mut self, id: u64) -> Result<&mut RollingRestart, ApplyError> {
         self.restart
             .as_mut()
@@ -757,24 +779,7 @@ impl ClusterState {
                 if self.restart.is_some() {
                     return Err(ApplyError::RestartInProgress);
                 }
-                let mut wanted = std::collections::BTreeSet::new();
-                for id in members {
-                    if !self.member(id)?.role.has_data() {
-                        return Err(ApplyError::NotDataMember(id));
-                    }
-                    wanted.insert(id);
-                }
-                // Standbys by id, then the primary.
-                let primary = self.primary();
-                let mut remaining: Vec<NodeId> = wanted
-                    .iter()
-                    .copied()
-                    .filter(|id| Some(*id) != primary)
-                    .collect();
-                remaining.extend(primary.filter(|p| wanted.contains(p)));
-                if remaining.is_empty() {
-                    return Err(ApplyError::NothingToRestart);
-                }
+                let remaining = self.restart_order(&members)?;
                 self.restart_seq += 1;
                 self.restart = Some(RollingRestart {
                     id: self.restart_seq,

@@ -39,4 +39,4 @@ make extension-check  # 扩展 SQL 与冻结副本一致，旧版本经升级脚
 | `conf` | pg_synod 写出的 `managed.conf` 样例（主库、备库），由测试保证与代码一致 |
 | `contrib` | 回调示例（VIP）与 keepalived 配置 |
 | `scripts` | `extension-check.sh`：扩展 SQL 的版本与升级检查 |
-| `bin/synod` | 命令行工具：`preflight`（pg_rewind、重新 clone）、`clone`（创建新成员）、`status`（集群状态与健康检查）、`conninfo`（多主机连接串）、`witness`（仲裁节点） |
+| `bin/synod` | 命令行工具：`preflight`（pg_rewind、重新 clone）、`clone`（创建新成员）、`status`（集群状态与健康检查）、`conninfo`（多主机连接串）、`witness`（仲裁节点），以及管理命令 `switch-over`、`pause`/`resume`、`restart`、`set`/`reset`、`set-role`、`set-zone` 等 |

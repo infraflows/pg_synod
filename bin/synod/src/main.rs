@@ -9,6 +9,7 @@
 //! - `status`: shows the cluster as one member sees it, with a health verdict;
 //! - `conninfo`: prints a multi-host libpq connection string over the members.
 
+mod admin;
 mod clone;
 mod preflight;
 mod status;
@@ -57,6 +58,27 @@ commands:
               (default 3, 0 for none); --load-balance adds load_balance_hosts=random
               (libpq 16+); --zone tries members in the client's zone first
 
+Administration, through the member at --address or the one configured in -D (default $PGDATA),
+with [SECURITY]; members are named by name or id. Exit code 0 done, 1 refused or not done in
+time, 2 bad usage, 3 unreachable:
+  switch-over --target <member> [--no-wait] [--timeout <s>]
+              hand the primary role over; waits until the target is the primary (60 s)
+  pause | resume
+              maintenance mode: no automatic failover or failback while paused
+  restart [--all] [--no-wait] [--timeout <s>] | restart --cancel
+              rolling restart of the members with settings waiting for a restart (all data
+              members with --all): standbys one at a time, then the primary after a
+              switch-over; waits until done (600 s)
+  set <name> <value> | reset <name>
+              set or remove a cluster-wide PostgreSQL setting
+  set-sync-mode strict|relaxed
+  set-role <member> voter|learner|witness
+  set-weight <member> <0-255>
+  set-admin <member> online|maintenance
+  set-zone <member> <zone>    ('' for none)
+  set-zone-priority <zone>[,<zone>...] [--failback-after <ms>]    ('' for none)
+  remove-member <member>
+
 SECURITY: [--tls-ca <file> --tls-cert <file> --tls-key <file>] [--auth-secret-file <file>]
               mutual TLS with the cluster, and the cluster secret file; with -D,
               synod.tls_* and synod.auth_secret_file are read from pgdata for what
@@ -74,6 +96,7 @@ fn main() -> ExitCode {
         Some("status") => status_command(&args[1..]),
         Some("conninfo") => conninfo_command(&args[1..]),
         Some("witness") => witness_command(&args[1..]),
+        Some(command) if admin::COMMANDS.contains(&command) => admin_command(command, &args[1..]),
         Some(other) => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
             ExitCode::from(2)
@@ -314,22 +337,32 @@ impl Contact {
 
     /// The member's status; on failure prints why and returns the exit code to use.
     fn fetch(&self, command: &str) -> Result<protocol::synod::v1::GetStatusResponse, ExitCode> {
-        let fail = |e: &str, code: u8| {
+        let (address, transport) = self.resolve(command)?;
+        status::fetch(&address, &transport, Duration::from_secs(5)).map_err(|e| {
             eprintln!("synod {command}: {e}");
-            ExitCode::from(code)
+            ExitCode::from(3)
+        })
+    }
+
+    /// The member's address and how to talk to it; on failure prints why and returns the
+    /// exit code to use.
+    fn resolve(&self, command: &str) -> Result<(String, consensus::Transport), ExitCode> {
+        let fail = |e: &str| {
+            eprintln!("synod {command}: {e}");
+            ExitCode::from(2)
         };
         // Flags win; otherwise a data directory names the files its member uses.
         let transport = self
             .security
             .transport(self.pgdata.as_deref())
-            .map_err(|e| fail(&e, 2))?;
+            .map_err(|e| fail(&e))?;
         let address = match (&self.address, &self.pgdata) {
             (Some(address), _) => address.clone(),
             (None, Some(pgdata)) => status::address_from_config(pgdata)
-                .map_err(|e| fail(&format!("{e}; pass --address"), 2))?,
-            (None, None) => return Err(fail("pass --address or -D, or set PGDATA", 2)),
+                .map_err(|e| fail(&format!("{e}; pass --address")))?,
+            (None, None) => return Err(fail("pass --address or -D, or set PGDATA")),
         };
-        status::fetch(&address, &transport, Duration::from_secs(5)).map_err(|e| fail(&e, 3))
+        Ok((address, transport))
     }
 }
 
@@ -391,6 +424,51 @@ fn conninfo_command(args: &[String]) -> ExitCode {
             eprintln!("synod conninfo: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn admin_command(command: &str, args: &[String]) -> ExitCode {
+    let fail = |failure: admin::Failure| {
+        let usage = if failure.exit_code() == 2 {
+            format!("\n\n{USAGE}")
+        } else {
+            String::new()
+        };
+        eprintln!("synod {command}: {}{usage}", failure.message());
+        ExitCode::from(failure.exit_code())
+    };
+    let mut contact = Contact::new();
+    let mut options = admin::Options::default();
+    let mut rest = args.iter().cloned();
+    while let Some(arg) = rest.next() {
+        if Contact::takes_value(&arg) {
+            let Some(value) = rest.next() else {
+                return fail(admin::Failure::Usage(format!("{arg} needs a value")));
+            };
+            contact.take(&arg, &value);
+            continue;
+        }
+        match options.take(&arg, &mut rest) {
+            Ok(true) => {}
+            Ok(false) => return fail(admin::Failure::Usage(format!("unknown option {arg}"))),
+            Err(failure) => return fail(failure),
+        }
+    }
+    if let Err(failure) = admin::check(command, &options) {
+        return fail(failure);
+    }
+    let (address, transport) = match contact.resolve(command) {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let result = admin::Session::connect(&address, &transport)
+        .and_then(|mut session| admin::run(command, &options, &mut session));
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(failure) => fail(failure),
     }
 }
 

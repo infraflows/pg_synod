@@ -257,6 +257,22 @@ synod status --address 10.0.0.2:7432 --json
 
 健康结论列出问题：未引导、没有 Raft leader、主库更替进行中、成员不可达（超过 3 秒没有心跳）、备库未在流复制、非主库可写、同步配置变更未确认、宽松模式下已降级为异步复制、主库不在首选 zone。退出码：0 健康，1 降级，2 用法错误，3 无法连接，便于接入监控。
 
+**管理命令。** synod 不经数据库连接，直接通过任一成员的 AdminService 修改集群，与 `synod.*` 的 SQL 管理函数等价。成员地址用 `--address` 或 `-D`（读取数据目录里的 `synod.local_address`），TLS 和集群密钥参数与 `synod status` 相同；成员可以用名字或 id 指定。
+
+| 命令 | 作用 |
+|---|---|
+| `synod switch-over --target pg2 [--no-wait] [--timeout 60]` | 计划内切换；默认等到目标就任主库。目标落后时选举可能改选其他成员，这时报告实际的新主库并以 1 退出 |
+| `synod pause` / `synod resume` | 维护模式 |
+| `synod restart [--all] [--no-wait] [--timeout 600]`、`synod restart --cancel` | 滚动重启有待生效设置的成员（`--all` 为全部数据成员）；默认等到全部完成，并确认这些成员不再报告待重启设置 |
+| `synod set <name> <value>`、`synod reset <name>` | 集群级设置 |
+| `synod set-sync-mode strict\|relaxed` | 同步模式 |
+| `synod set-role <member> voter\|learner\|witness`、`set-weight <member> <0-255>`、`set-admin <member> online\|maintenance`、`set-zone <member> <zone>`、`remove-member <member>` | 成员属性与移除 |
+| `synod set-zone-priority dc1,dc2 [--failback-after <ms>]` | 机房优先级与自动回切 |
+
+退出码：0 完成，1 被集群拒绝或没有在超时内完成，2 用法错误（参数在连接集群之前就校验），3 无法连接。
+
+实测（e2e `admin-cli.sh`）：用这些命令完成设置下发、改机房和权重、改角色、维护模式开关、切换到 pg2（命令在新主库就任后返回）、下发 `max_connections` 后滚动重启；未知成员和非法权重以 2 退出，连不上以 3 退出，移除 voter 被拒绝以 1 退出。
+
 **`synod witness`。** 只投票、不运行 PG 的 Raft 成员，用于两个数据节点（例如两机房各一个）时凑出奇数票：
 
 ```bash
@@ -284,7 +300,7 @@ synod witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
 
 实测（两个 PG18 数据节点 + witness，relaxed）：硬杀 pg1，9 s 后 pg2 提升，再过 5 s 降级，第 14 s 写入成功；pg1 重启后同步恢复。
 
-**维护模式。** `SELECT synod.pause()` 暂停自动故障转移，`SELECT synod.resume()` 恢复，相当于 Patroni 的 pause。它解决的问题是：安全启动会让重启后的主库以备库身份起来、请求重新选主，而选举在平局时偏向“不是旧主库”的成员，所以为了小版本升级等原因原地重启主库，以前必然换主。暂停期间：
+**维护模式。** `SELECT synod.pause()`（或 `synod pause`）暂停自动故障转移，`SELECT synod.resume()`（`synod resume`）恢复，相当于 Patroni 的 pause。它解决的问题是：安全启动会让重启后的主库以备库身份起来、请求重新选主，而选举在平局时偏向“不是旧主库”的成员，所以为了小版本升级等原因原地重启主库，以前必然换主。暂停期间：
 
 - leader 不因主库心跳中断而发起故障转移，也不做机房回切。故障检测和回切的计时在恢复时重新开始，暂停期间的时间不会累计成一次故障转移。
 - 主库原地重启后仍会发起重新选举（它以备库身份起来，必须重新 promote），但这时选举把旧主库排在 switchover 目标之后、机房优先级之前，并像 switchover 等目标那样最多等一个 `failover_timeout` 让它上报，所以它重新当选。WAL 仍然优先：有备库比它领先时还是选备库。重新 promote 会产生一个新时间线，备库随即跟上，主库所在的机器和连接串都不变。
@@ -405,7 +421,7 @@ VIP 有两种做法：
 
 **待重启设置与滚动重启。** 需要重启才能生效的设置（例如 `max_connections`、`shared_buffers`）下发后，每个成员在心跳里带上自己 `pg_settings.pending_restart` 为真的设置名：`synod status` 在成员表下列出“pg2 needs a restart for: max_connections”，`synod.members()` 有 `pending_restart` 列。这只是提示，不算健康问题。
 
-`SELECT synod.restart()` 逐个重启有待生效设置的成员（`synod.restart(pending_only => false)` 重启全部数据成员），返回顺序，例如 `restarting pg2, then pg3, then pg1`；`synod.cancel_restart()` 停止，正在重启的那个仍会完成。
+`SELECT synod.restart()`（或 `synod restart`，会等到全部完成）逐个重启有待生效设置的成员（`synod.restart(pending_only => false)` 重启全部数据成员），返回顺序，例如 `restarting pg2, then pg3, then pg1`；`synod.cancel_restart()` 停止，正在重启的那个仍会完成。
 
 - 重启计划记在 Raft 复制的集群状态里（`BeginRestart`），顺序是备库按 id、主库最后。leader 在每个数据成员都在上报、每个备库都在流复制时才推进到下一个（`RestartNext`），所以同一时间只有一个成员在重启，前一个回来并重新流复制之前不会动下一个。
 - 轮到备库时，它在 `pg_synod/restarted_for` 记下计划的 id 后关机，由 systemd（`Restart=always`）拉起；回来后控制器看到记录就上报 `RestartDone`，然后删掉记录。用本地记录而不是比较启动时间，不依赖各节点时钟一致；为更早的计划重启过的成员也不会被误算。
@@ -474,6 +490,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `failover-slots.sh` | 逻辑槽故障转移（PG17 起；更早的版本只检查警告且不写入设置） |
 | `reclone.sh` | 所需 WAL 已被回收的备库自动重新克隆 |
 | `settings-zones.sh` | 集群设置与机房优先级、回切 |
+| `admin-cli.sh` | synod 管理命令：设置、成员属性、维护模式、switch-over、滚动重启，以及用法错误、被拒绝、无法连接时的退出码 |
 | `rolling-restart.sh` | 需要重启的集群设置在各成员显示为待重启；`synod.restart()` 先逐个重启备库，再 switchover 后重启旧主库；完成后设置全部生效、数据完整 |
 | `maintenance.sh` | 维护模式：原地重启主库不换主，主库停机超过故障转移超时也不切换；恢复后照常故障转移 |
 | `callbacks.sh` | 回调脚本和 `contrib/callbacks/vip.sh` 搬移 VIP（`ip` 命令用假脚本代替） |
@@ -613,6 +630,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式、待重启设置与滚动重启 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式、待重启设置与滚动重启、synod 管理命令 |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

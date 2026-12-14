@@ -255,7 +255,7 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
     if status.failover_paused {
         problems.push(
             "automatic failover is paused (maintenance mode): if the primary fails, no standby \
-             takes over until it is resumed with SELECT synod.resume()"
+             takes over until it is resumed (synod resume, or SELECT synod.resume())"
                 .to_owned(),
         );
     }

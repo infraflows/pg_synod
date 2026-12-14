@@ -367,23 +367,23 @@ impl AdminService for AdminServer {
         &self,
         request: Request<pb::BeginRestartRequest>,
     ) -> Result<Response<pb::BeginRestartResponse>, Status> {
-        let members = request
+        let members: Vec<cluster::NodeId> = request
             .into_inner()
             .member_ids
             .into_iter()
             .map(cluster::NodeId)
             .collect();
-        self.0.propose(Command::BeginRestart { members }).await?;
+        // The order from this node's state, as the leader computes it: this node may apply the
+        // command only after the reply.
         let order = self
             .0
             .state
             .borrow()
-            .restart
-            .as_ref()
-            .map(|r| r.remaining.iter().map(|id| id.0).collect())
-            .unwrap_or_default();
+            .restart_order(&members)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        self.0.propose(Command::BeginRestart { members }).await?;
         Ok(Response::new(pb::BeginRestartResponse {
-            member_ids: order,
+            member_ids: order.iter().map(|id| id.0).collect(),
         }))
     }
 
