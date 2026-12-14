@@ -1,4 +1,4 @@
-.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check pg-check matrix check
+.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check pg-check matrix e2e check
 
 # PostgreSQL major version used by the pg_synod targets; must be initialized with
 # `cargo pgrx init`. Supported: pg15 pg16 pg17 pg18.
@@ -53,6 +53,13 @@ pg-check:
 # pg-check on every supported version; each must be initialized with `cargo pgrx init`.
 matrix:
 	@for pg in $(PGS); do echo "== $$pg"; $(MAKE) --no-print-directory pg-check PG=$$pg || exit 1; done
+
+# End-to-end tests against real clusters on $(PG): all of them, or E2E="failover relaxed".
+E2E ?=
+e2e:
+	cargo build -p synodctl
+	cd crates/pg_synod && cargo pgrx install --pg-config $(PG_CONFIG)
+	PG_CONFIG=$(PG_CONFIG) tests/e2e/run.sh $(E2E)
 
 # Full local gate.
 check: proto-lint lint test pgtest extension-check

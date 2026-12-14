@@ -21,6 +21,8 @@ PostgreSQL 内置高可用集群扩展，用 Rust 实现。目标与 MySQL Group
 make check   # buf lint + clippy + 全部测试（含 pg_synod 的 pg_test）+ extension-check
 make pgtest  # 只跑 pg_synod 的 pg_test，默认 PG18，可用 PG=pg15 指定版本
 make matrix  # 在 PG15、16、17、18 上依次跑 clippy、pg_test 和 extension-check
+make e2e PG=pg17                 # 在真实集群上跑 tests/e2e 下的全部端到端测试
+make e2e PG=pg18 E2E="failover tls"  # 只跑指定的几个
 make proto   # 修改 proto/ 后重新生成 crates/protocol
 make schema-freeze    # 升版本或改扩展 SQL 后冻结当前版本的 SQL
 make extension-check  # 扩展 SQL 与冻结副本一致，旧版本经升级脚本得到与全新安装相同的结果

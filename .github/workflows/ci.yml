@@ -1,5 +1,6 @@
 # Continuous integration: the Rust crates on their own, and the pg_synod extension on every
-# supported PostgreSQL major version (see `make matrix` for the same locally).
+# supported PostgreSQL major version, from unit tests up to real clusters (see `make matrix`
+# and `make e2e` for the same locally).
 name: CI
 
 on:
@@ -71,3 +72,14 @@ jobs:
           fi
       - name: Lint, tests and extension check
         run: make pg-check PG=pg${{ matrix.pg }}
+      - name: End-to-end tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e"
+          TMPDIR="$RUNNER_TEMP/e2e" make e2e PG=pg${{ matrix.pg }}
+      # A failed test keeps its work directory: server logs, callback logs, status dumps.
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-pg${{ matrix.pg }}
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore

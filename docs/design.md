@@ -411,9 +411,28 @@ make pgtest           # 在 pgrx 启动的临时 PG18 中运行 #[pg_test]
 make pgtest PG=pg15   # 指定其他已初始化的版本
 make pg-check PG=pg17 # 某个版本上的 clippy、pg_test 与 extension-check
 make matrix           # pg-check 依次跑 PG15、16、17、18（需先 cargo pgrx init 这四个版本）
+make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只跑指定的
 ```
 
-**CI 与版本矩阵。** `.github/workflows/ci.yml` 有两个 job：`rust`（buf lint、rustfmt、workspace 的 clippy 和测试）和 `postgres`（PG15 到 18 各一个，执行 `make pg-check`）。pgrx 编译的 PG 用 actions/cache 缓存。仓库目前还没有远程，工作流还没有在 GitHub 上实际运行过，本机也没有 Docker，所以 Linux 上的构建尚未验证；这四个版本的矩阵已在 macOS 上本地跑通（`make matrix`）。
+**端到端测试。** `tests/e2e` 下每个脚本在临时目录里搭一个真实集群（几个 PG 实例、一个 witness，需要时再加一个模拟进程管理器的 supervisor 循环），覆盖一个场景，全部通过 `synodctl` 和 SQL 操作和检查：
+
+| 脚本 | 场景 |
+|---|---|
+| `failover.sh` | 主库崩溃后的故障转移、libpq 路由写入不丢行、旧主重新入组、switchover、全部重启 |
+| `relaxed.sh` | relaxed 模式下备库全失联时降级，恢复后回到同步 |
+| `read-consistency.sh` | 备库上的 `BEFORE`/会话一致读 |
+| `failover-slots.sh` | 逻辑槽故障转移（PG17 起；更早的版本只检查警告且不写入设置） |
+| `reclone.sh` | 所需 WAL 已被回收的备库自动重新克隆 |
+| `settings-zones.sh` | 集群设置与机房优先级、回切 |
+| `callbacks.sh` | 回调脚本和 `contrib/callbacks/vip.sh` 搬移 VIP（`ip` 命令用假脚本代替） |
+| `flow-control.sh` | 备库回放落后时限流，滞后保持有界 |
+| `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synodctl` 用管理员证书访问，明文访问被拒 |
+
+`lib.sh` 提供公共函数。端口从 `E2E_PORT_BASE`（默认 25400）起分配，测试依次运行。失败的测试保留工作目录（`E2E_KEEP=1` 时通过的也保留），并在失败步骤前后打印各节点日志的末尾。CI 的 `postgres` job 在 `make pg-check` 之后对同一版本执行 `make e2e`，失败时把工作目录作为 artifact 上传。
+
+编写这些测试时发现并修复了一个选举问题：switchover 时旧主重启，Raft leader 往往也随之换人；心跳只发给 leader，新 leader 还没收到任何心跳，会把尚未上报的成员都当成失联，只凭旧主的上报就选举，结果在平局中选回旧主。现在新 leader 上任后的一个 `failover_timeout` 内，没听到心跳的成员按存活处理；switchover 的目标存活且可当选时，最多等一个 `failover_timeout` 让它上报，而不是只等 1 s 的选举宽限期。
+
+**CI 与版本矩阵。** `.github/workflows/ci.yml` 有两个 job：`rust`（buf lint、rustfmt、workspace 的 clippy 和测试）和 `postgres`（PG15 到 18 各一个，执行 `make pg-check` 和 `make e2e`）。pgrx 编译的 PG 用 actions/cache 缓存。仓库目前还没有远程，工作流还没有在 GitHub 上实际运行过，本机也没有 Docker，所以 Linux 上的构建尚未验证；这四个版本的矩阵已在 macOS 上本地跑通（`make matrix`）。
 
 版本相关的功能也在真实集群上分别验证过：PG17 上逻辑槽故障转移的完整流程（同步、持久化、故障转移后保留、旧主库重新入组后清理残留槽并重新同步）与 PG18 一致；PG16 上开启 `synod.failover_slots` 只给出警告，不写入它不认识的设置，故障转移和 rewind 后重新入组正常。
 
