@@ -102,5 +102,6 @@
     ],
     "failback_after_ms": 60000
   },
-  "level": 1
+  "level": 1,
+  "failover_paused": true
 }

@@ -385,6 +385,7 @@ impl View {
                 "timeline": epoch.map(|e| e.timeline.0),
                 "transition": self.state.transition.is_some(),
                 "raft_leader": self.raft_leader,
+                "failover_paused": self.state.failover_paused,
             },
         })
     }

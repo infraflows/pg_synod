@@ -181,6 +181,22 @@ mod tests {
             "SELECT format('%s/%s', c.level, m.level) FROM synod.cluster_status() c, synod.members() m",
         );
         assert_eq!(levels.unwrap().as_deref(), Some("1/1"));
+        // Maintenance mode.
+        let paused = "SELECT failover_paused::text FROM synod.cluster_status()";
+        assert_eq!(
+            Spi::get_one::<String>(paused).unwrap().as_deref(),
+            Some("false")
+        );
+        Spi::run("SELECT synod.pause()").unwrap();
+        assert_eq!(
+            Spi::get_one::<String>(paused).unwrap().as_deref(),
+            Some("true")
+        );
+        Spi::run("SELECT synod.resume()").unwrap();
+        assert_eq!(
+            Spi::get_one::<String>(paused).unwrap().as_deref(),
+            Some("false")
+        );
         // synod.replication_conninfo is 'host=localhost' in the test cluster.
         let conninfo = Spi::get_one::<String>("SELECT synod.conninfo(dbname => 'app')");
         assert_eq!(

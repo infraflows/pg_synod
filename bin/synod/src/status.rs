@@ -36,6 +36,8 @@ pub struct StatusView {
     /// upgrade in progress).
     pub level: u32,
     pub upgraded: Vec<String>,
+    /// Maintenance mode: no automatic failover or failback.
+    pub failover_paused: bool,
     pub health: Health,
 }
 
@@ -232,6 +234,14 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
         }
     });
 
+    if status.failover_paused {
+        problems.push(
+            "automatic failover is paused (maintenance mode): if the primary fails, no standby \
+             takes over until it is resumed with SELECT synod.resume()"
+                .to_owned(),
+        );
+    }
+
     let priority = status.zone_priority.clone().unwrap_or_default();
     if let Some(first) = priority.zones.first()
         && transition.is_none()
@@ -273,6 +283,7 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             .filter(|m| m.level > status.cluster_level.max(1))
             .map(|m| m.name.clone())
             .collect(),
+        failover_paused: status.failover_paused,
         health: Health {
             healthy: problems.is_empty(),
             problems,
@@ -334,6 +345,9 @@ pub fn render_text(view: &StatusView) -> String {
                 let _ = writeln!(out, "            reported {member} at {position}");
             }
         }
+    }
+    if view.failover_paused {
+        let _ = writeln!(out, "maintenance automatic failover paused");
     }
     let upgrade = if view.upgraded.is_empty() {
         String::new()
@@ -593,6 +607,7 @@ mod tests {
             raft_leader_id: 2,
             settings: Default::default(),
             zone_priority: None,
+            failover_paused: false,
             cluster_level: 1,
         }
     }
@@ -703,6 +718,20 @@ mod tests {
             v.health
         );
         assert!(render_text(&v).contains("[relaxed, degraded]"));
+    }
+
+    #[test]
+    fn maintenance_mode_is_a_problem() {
+        let mut s = healthy();
+        s.failover_paused = true;
+        let v = view(&s);
+        assert!(!v.health.healthy);
+        assert!(
+            v.health.problems[0].starts_with("automatic failover is paused"),
+            "{:?}",
+            v.health
+        );
+        assert!(render_text(&v).contains("maintenance automatic failover paused"));
     }
 
     #[test]

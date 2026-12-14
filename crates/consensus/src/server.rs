@@ -351,6 +351,17 @@ impl AdminService for AdminServer {
         self.0.propose(Command::SetSyncMode { mode }).await?;
         Ok(Response::new(pb::SetSyncModeResponse {}))
     }
+
+    async fn set_failover_paused(
+        &self,
+        request: Request<pb::SetFailoverPausedRequest>,
+    ) -> Result<Response<pb::SetFailoverPausedResponse>, Status> {
+        let paused = request.into_inner().paused;
+        self.0
+            .propose(Command::SetFailoverPaused { paused })
+            .await?;
+        Ok(Response::new(pb::SetFailoverPausedResponse {}))
+    }
 }
 
 /// Builds the GetStatus reply from the replicated cluster state.
@@ -416,6 +427,7 @@ pub fn status_response(
         }),
         raft_leader_id: raft_leader.unwrap_or(0),
         cluster_level: state.level(),
+        failover_paused: state.failover_paused,
         settings: state
             .settings
             .iter()

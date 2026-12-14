@@ -142,6 +142,11 @@ pub(crate) fn render(inner: &Inner, view: &View) -> String {
         "Whether replication is degraded to asynchronous (relaxed mode only).",
         [(vec![], flag(state.sync_degraded))],
     );
+    out.gauge(
+        "synod_failover_paused",
+        "Whether maintenance mode pauses automatic failover and failback.",
+        [(vec![], flag(state.failover_paused))],
+    );
 
     out.gauge(
         "synod_pg_up",

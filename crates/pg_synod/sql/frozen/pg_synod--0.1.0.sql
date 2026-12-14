@@ -16,7 +16,7 @@ AS 'MODULE_PATHNAME', 'bootstrap_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:375
+-- crates/pg_synod/src/admin.rs:394
 -- pg_synod::admin::cluster_status
 CREATE  FUNCTION "cluster_status"() RETURNS TABLE (
 	"cluster_id" TEXT,  /* String */
@@ -29,7 +29,8 @@ CREATE  FUNCTION "cluster_status"() RETURNS TABLE (
 	"transition_phase" TEXT,  /* Option < String > */
 	"sync_mode" TEXT,  /* Option < String > */
 	"sync_degraded" bool,  /* bool */
-	"level" INT  /* i32 */
+	"level" INT,  /* i32 */
+	"failover_paused" bool  /* bool */
 )
 STRICT
 LANGUAGE c /* Rust */
@@ -37,7 +38,7 @@ AS 'MODULE_PATHNAME', 'cluster_status_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:195
+-- crates/pg_synod/src/admin.rs:214
 -- pg_synod::admin::conninfo
 CREATE  FUNCTION "conninfo"(
 	"target" TEXT DEFAULT 'primary', /* & str */
@@ -64,7 +65,7 @@ AS 'MODULE_PATHNAME', 'join_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/read.rs:298
+-- crates/pg_synod/src/read.rs:299
 -- pg_synod::read::last_commit_lsn
 
 CREATE FUNCTION "last_commit_lsn"() RETURNS pg_lsn
@@ -94,7 +95,7 @@ AS 'MODULE_PATHNAME', 'local_status_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:328
+-- crates/pg_synod/src/admin.rs:347
 -- pg_synod::admin::members
 CREATE  FUNCTION "members"() RETURNS TABLE (
 	"id" bigint,  /* i64 */
@@ -114,6 +115,15 @@ AS 'MODULE_PATHNAME', 'members_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
+-- crates/pg_synod/src/admin.rs:191
+-- pg_synod::admin::pause
+CREATE  FUNCTION "pause"() RETURNS void
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'pause_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
 -- crates/pg_synod/src/admin.rs:136
 -- pg_synod::admin::remove_member
 CREATE  FUNCTION "remove_member"(
@@ -122,6 +132,15 @@ CREATE  FUNCTION "remove_member"(
 STRICT
 LANGUAGE c /* Rust */
 AS 'MODULE_PATHNAME', 'remove_member_wrapper';
+/* </end connected objects> */
+
+/* <begin connected objects> */
+-- crates/pg_synod/src/admin.rs:197
+-- pg_synod::admin::resume
+CREATE  FUNCTION "resume"() RETURNS void
+STRICT
+LANGUAGE c /* Rust */
+AS 'MODULE_PATHNAME', 'resume_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
@@ -137,7 +156,7 @@ AS 'MODULE_PATHNAME', 'set_role_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:232
+-- crates/pg_synod/src/admin.rs:251
 -- pg_synod::admin::set_setting
 CREATE  FUNCTION "set_setting"(
 	"name" TEXT, /* & str */
@@ -171,7 +190,7 @@ AS 'MODULE_PATHNAME', 'set_weight_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:299
+-- crates/pg_synod/src/admin.rs:318
 -- pg_synod::admin::set_zone
 CREATE  FUNCTION "set_zone"(
 	"id" bigint, /* i64 */
@@ -183,7 +202,7 @@ AS 'MODULE_PATHNAME', 'set_zone_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:312
+-- crates/pg_synod/src/admin.rs:331
 -- pg_synod::admin::set_zone_priority
 CREATE  FUNCTION "set_zone_priority"(
 	"zones" TEXT[], /* Vec < String > */
@@ -195,7 +214,7 @@ AS 'MODULE_PATHNAME', 'set_zone_priority_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:266
+-- crates/pg_synod/src/admin.rs:285
 -- pg_synod::admin::settings
 CREATE  FUNCTION "settings"() RETURNS TABLE (
 	"name" TEXT,  /* String */
@@ -230,7 +249,7 @@ AS 'MODULE_PATHNAME', 'version_wrapper';
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/read.rs:310
+-- crates/pg_synod/src/read.rs:311
 -- pg_synod::read::wait_for_lsn
 
 CREATE FUNCTION "wait_for_lsn"("lsn" pg_lsn, "timeout_ms" integer DEFAULT NULL) RETURNS boolean
@@ -238,7 +257,7 @@ VOLATILE PARALLEL RESTRICTED LANGUAGE c AS 'MODULE_PATHNAME', 'wait_for_lsn_wrap
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/read.rs:326
+-- crates/pg_synod/src/read.rs:327
 -- pg_synod::read::wait_for_primary
 
 CREATE FUNCTION "wait_for_primary"("timeout_ms" integer DEFAULT NULL) RETURNS pg_lsn
@@ -246,7 +265,7 @@ VOLATILE PARALLEL RESTRICTED LANGUAGE c AS 'MODULE_PATHNAME', 'wait_for_primary_
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:430
+-- crates/pg_synod/src/admin.rs:451
 -- finalize
 
 GRANT USAGE ON SCHEMA synod TO PUBLIC;

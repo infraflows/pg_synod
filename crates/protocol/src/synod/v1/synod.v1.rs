@@ -229,6 +229,9 @@ pub struct GetStatusResponse {
     /// Cluster feature level: the highest every member supports once the leader raised it.
     #[prost(uint32, tag="9")]
     pub cluster_level: u32,
+    /// Maintenance mode is on: see SetFailoverPaused.
+    #[prost(bool, tag="10")]
+    pub failover_paused: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ZonePriority {
@@ -368,6 +371,14 @@ pub struct SetSyncModeRequest {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetSyncModeResponse {
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetFailoverPausedRequest {
+    #[prost(bool, tag="1")]
+    pub paused: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetFailoverPausedResponse {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetSettingRequest {

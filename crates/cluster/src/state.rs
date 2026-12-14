@@ -133,6 +133,11 @@ pub enum Command {
     SetSyncMode {
         mode: SyncMode,
     },
+    /// Maintenance mode: while paused, the leader starts no automatic failover or failback,
+    /// and a restarted primary is elected again in preference to its standbys.
+    SetFailoverPaused {
+        paused: bool,
+    },
     /// Relaxed mode only: run without synchronous standbys (or again with them). Proposed by
     /// the leader when none of the primary's sync standbys is available, and when one is back.
     SetSyncDegraded {
@@ -179,6 +184,7 @@ impl Command {
             | Command::Promoted { .. }
             | Command::ConfirmSync { .. }
             | Command::SetSyncMode { .. }
+            | Command::SetFailoverPaused { .. }
             | Command::SetSyncDegraded { .. }
             | Command::SetSetting { .. }
             | Command::SetZone { .. }
@@ -296,6 +302,9 @@ pub struct ClusterState {
     /// levels existed: read it with [`ClusterState::level`].
     #[serde(default)]
     pub level: u32,
+    /// Maintenance mode; see [`Command::SetFailoverPaused`].
+    #[serde(default)]
+    pub failover_paused: bool,
 }
 
 /// Zones in order of preference for the primary. Elections prefer a better zone among the
@@ -675,6 +684,12 @@ impl ClusterState {
                     }
                 }
                 self.zone_priority = priority;
+            }
+            Command::SetFailoverPaused { paused } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                self.failover_paused = paused;
             }
             Command::SetSyncMode { mode } => {
                 if self.cluster_id.is_none() {

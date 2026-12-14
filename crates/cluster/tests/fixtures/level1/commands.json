@@ -108,6 +108,11 @@
     }
   },
   {
+    "SetFailoverPaused": {
+      "paused": true
+    }
+  },
+  {
     "SetSyncDegraded": {
       "degraded": true
     }

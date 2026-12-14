@@ -98,7 +98,10 @@ pub fn decide(state: &ClusterState) -> Decision {
     };
     // Tie-breaks among the holders of the most WAL: the switchover target, then the better
     // zone, then not the old primary (avoids flapping), then higher weight, then lower id. A
-    // zone never outweighs WAL: only holders are compared.
+    // zone never outweighs WAL: only holders are compared. In maintenance mode the old
+    // primary comes right after the target instead: a primary restarted in place (safe boot
+    // brings it back as a standby) takes office again rather than handing over.
+    let paused = state.failover_paused;
     let winner = holders
         .iter()
         .copied()
@@ -108,8 +111,9 @@ pub fn decide(state: &ClusterState) -> Decision {
             let zone_rank = state.zone_priority.rank(&m.zone);
             (
                 Some(*id) == target,
+                paused && *id == t.from,
                 Reverse(zone_rank),
-                *id != t.from,
+                !paused && *id != t.from,
                 m.weight,
                 Reverse(*id),
             )
@@ -386,5 +390,51 @@ mod tests {
         report(&mut lagging, 2, 200);
         report(&mut lagging, 3, 150);
         assert_eq!(decide(&lagging), elect(2, 200));
+    }
+
+    #[test]
+    fn maintenance_mode_keeps_a_restarted_primary() {
+        // Normally the standby wins a tie with the old primary.
+        let mut s = failover(3);
+        report(&mut s, 1, 120);
+        report(&mut s, 2, 120);
+        assert_eq!(decide(&s), elect(2, 120));
+
+        // Paused, the primary that restarted in place takes office again, even against a
+        // better zone.
+        let mut s = cluster(3);
+        s.apply(Command::SetFailoverPaused { paused: true })
+            .unwrap();
+        s.apply(Command::SetZone {
+            id: NodeId(2),
+            zone: "dc1".into(),
+        })
+        .unwrap();
+        s.apply(Command::SetZonePriority(crate::ZonePriority {
+            zones: vec!["dc1".into()],
+            failback_after_ms: None,
+        }))
+        .unwrap();
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        report(&mut s, 1, 120);
+        report(&mut s, 2, 120);
+        assert_eq!(decide(&s), elect(1, 120));
+        // WAL still comes first: a standby ahead of it wins.
+        report(&mut s, 3, 130);
+        assert_eq!(decide(&s), elect(3, 130));
+
+        // A switchover's target still wins.
+        let mut s = cluster(3);
+        s.apply(Command::SetFailoverPaused { paused: true })
+            .unwrap();
+        s.apply(Command::BeginSwitchover {
+            term: Term(2),
+            target: NodeId(3),
+        })
+        .unwrap();
+        for node in [1, 2, 3] {
+            report(&mut s, node, 200);
+        }
+        assert_eq!(decide(&s), elect(3, 200));
     }
 }

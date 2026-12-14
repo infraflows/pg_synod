@@ -441,6 +441,42 @@ async fn switchover_waits_for_its_target_across_a_leader_change() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maintenance_mode_pauses_automatic_failover() {
+    let root = TempDir::new().unwrap();
+    let nodes = three_nodes(root.path(), Duration::from_secs(30)).await;
+    nodes[&2]
+        .propose(Command::SetFailoverPaused { paused: true })
+        .await
+        .unwrap();
+    wait_until("the pause to apply", || state(&nodes[&3]).failover_paused).await;
+
+    // The primary's database goes away: well past the failover timeout (1 s), nothing starts.
+    nodes[&1].set_local_status(None);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        state(&nodes[&2]).transition.is_none(),
+        "no failover while paused"
+    );
+    assert_eq!(state(&nodes[&2]).epoch.unwrap().primary, NodeId(1));
+
+    // Resumed, the failure detector starts afresh and fails over as usual.
+    nodes[&3]
+        .propose(Command::SetFailoverPaused { paused: false })
+        .await
+        .unwrap();
+    wait_until("failover after resuming", || {
+        state(&nodes[&2])
+            .transition
+            .is_some_and(|t| t.from == NodeId(1))
+    })
+    .await;
+
+    for (_, node) in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stuck_promotion_is_superseded_by_a_new_term() {
     let root = TempDir::new().unwrap();
     let nodes = three_nodes(root.path(), Duration::from_millis(800)).await;

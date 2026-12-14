@@ -204,7 +204,7 @@ bin/
 | `read.rs` | 读一致性：共享内存中的提交位置、提交回调、`ExecutorStart_hook`、`synod.last_commit_lsn()`、`synod.wait_for_lsn()`、`synod.wait_for_primary()`，见第 5 节 |
 | `flow.rs` | 流控：共享内存中的提交延迟，写事务提交时按它睡眠 |
 | `callback.rs` | 用户回调：角色变化时按顺序运行 `synod.callback` 脚本，见“回调与 VIP” |
-| `api.rs` / `admin.rs` | `synod.version()`、`synod.local_status()`；`synod.bootstrap()`、`join(seed, role)`、`remove_member(id)`、`set_role(id, role)`、`set_weight(id, weight)`、`set_sync_mode(mode)`、`switchover(target)`、`set_setting(name, value)`、`settings()`、`set_zone(id, zone)`、`set_zone_priority(zones, failback_after_ms)`、`members()`、`cluster_status()`、`conninfo(target, ...)`（会话进程通过本机 gRPC 调用后台进程里的 AdminService） |
+| `api.rs` / `admin.rs` | `synod.version()`、`synod.local_status()`；`synod.bootstrap()`、`join(seed, role)`、`remove_member(id)`、`set_role(id, role)`、`set_weight(id, weight)`、`set_sync_mode(mode)`、`pause()`、`resume()`、`switchover(target)`、`set_setting(name, value)`、`settings()`、`set_zone(id, zone)`、`set_zone_priority(zones, failback_after_ms)`、`members()`、`cluster_status()`、`conninfo(target, ...)`（会话进程通过本机 gRPC 调用后台进程里的 AdminService） |
 | `managed_conf.rs` | 原子读写 `$PGDATA/pg_synod/managed.conf` |
 
 **安全启动。** 已入组的节点每次启动都由 `_PG_init` 创建 `standby.signal`：前主库重启后必须重新被选举才能接受写入。整个集群重启后，所有节点都以备库启动，原主库的控制器发现自己“应为主库却在恢复中”，发起重新选主。
@@ -283,6 +283,15 @@ synod witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
 **同步模式。** 默认 strict：提交必须得到 k 个同步备库确认，RPO = 0。`SELECT synod.set_sync_mode('relaxed')` 切换到宽松模式：主库健康、而所有候选备库（Voter，不含主库）连续 `failover_timeout` 都没有在流复制（心跳新鲜、处于恢复中且 wal_receiver 在流复制）时，leader 提交 `SetSyncDegraded`，同步配置经普通的配置变更改成 k = 0，主库按异步复制继续写入；任一候选备库恢复流复制后自动退出降级。降级本身就是一次配置变更，覆盖条件随之变为“需要旧主库自己的上报”，所以降级期间主库宕机不会自动故障转移，因为只有它拥有降级期间的提交。切回 strict 立即退出降级。`synod status` 和 `synod.cluster_status()` 显示模式与是否降级，降级会列为问题。
 
 实测（两个 PG18 数据节点 + witness，relaxed）：硬杀 pg1，9 s 后 pg2 提升，再过 5 s 降级，第 14 s 写入成功；pg1 重启后同步恢复。
+
+**维护模式。** `SELECT synod.pause()` 暂停自动故障转移，`SELECT synod.resume()` 恢复，相当于 Patroni 的 pause。它解决的问题是：安全启动会让重启后的主库以备库身份起来、请求重新选主，而选举在平局时偏向“不是旧主库”的成员，所以为了小版本升级等原因原地重启主库，以前必然换主。暂停期间：
+
+- leader 不因主库心跳中断而发起故障转移，也不做机房回切。故障检测和回切的计时在恢复时重新开始，暂停期间的时间不会累计成一次故障转移。
+- 主库原地重启后仍会发起重新选举（它以备库身份起来，必须重新 promote），但这时选举把旧主库排在 switchover 目标之后、机房优先级之前，并像 switchover 等目标那样最多等一个 `failover_timeout` 让它上报，所以它重新当选。WAL 仍然优先：有备库比它领先时还是选备库。重新 promote 会产生一个新时间线，备库随即跟上，主库所在的机器和连接串都不变。
+- 手动 switchover、同步配置维护、宽松模式降级都照常工作。
+- 主库真的宕机时不会有备库接替，直到 `synod.resume()`（或手动处理）；所以 `synod status` 把维护模式列为问题（退出码 1），`synod.cluster_status()` 有 `failover_paused` 列，HTTP 状态 JSON 和 `/metrics`（`synod_failover_paused`）也会显示。
+
+实测（e2e `maintenance.sh`）：暂停后原地重启主库，约 2 s 后它重新成为主库并接受写入；主库停机 12 s（超过 5 s 的故障转移超时）期间没有备库接替，重新启动后它继续当主库，数据完整；恢复后集群立即回到健康状态，主库崩溃时 6 s 内由备库接替。
 
 **HTTP 健康端点。** 设置 `synod.http_address`（如 `0.0.0.0:8008`）后，每个成员提供给负载均衡用的健康检查。路径与 Patroni 同名，现有的 HAProxy 配置可以直接用：检查通过返回 200，不通过返回 503，响应体都是本节点状态的 JSON。
 
@@ -454,6 +463,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `failover-slots.sh` | 逻辑槽故障转移（PG17 起；更早的版本只检查警告且不写入设置） |
 | `reclone.sh` | 所需 WAL 已被回收的备库自动重新克隆 |
 | `settings-zones.sh` | 集群设置与机房优先级、回切 |
+| `maintenance.sh` | 维护模式：原地重启主库不换主，主库停机超过故障转移超时也不切换；恢复后照常故障转移 |
 | `callbacks.sh` | 回调脚本和 `contrib/callbacks/vip.sh` 搬移 VIP（`ip` 命令用假脚本代替） |
 | `flow-control.sh` | 备库回放落后时限流，滞后保持有界 |
 | `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synod` 用管理员证书访问，明文访问被拒 |
@@ -591,6 +601,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式 |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

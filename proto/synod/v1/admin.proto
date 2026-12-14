@@ -24,6 +24,9 @@ service AdminService {
   // Planned switchover. Returns once started; callers observe completion via GetStatus.
   rpc Switchover(SwitchoverRequest) returns (SwitchoverResponse);
   rpc SetSyncMode(SetSyncModeRequest) returns (SetSyncModeResponse);
+  // Maintenance mode: while paused, no automatic failover or failback starts, and a primary
+  // restarted in place takes office again instead of handing over to a standby.
+  rpc SetFailoverPaused(SetFailoverPausedRequest) returns (SetFailoverPausedResponse);
   // Sets or removes a cluster-wide PostgreSQL setting, which every data member writes into
   // its managed.conf if its server accepts the value.
   rpc SetSetting(SetSettingRequest) returns (SetSettingResponse);
@@ -59,6 +62,8 @@ message GetStatusResponse {
   ZonePriority zone_priority = 8;
   // Cluster feature level: the highest every member supports once the leader raised it.
   uint32 cluster_level = 9;
+  // Maintenance mode is on: see SetFailoverPaused.
+  bool failover_paused = 10;
 }
 
 message ZonePriority {
@@ -160,6 +165,12 @@ message SetSyncModeRequest {
 }
 
 message SetSyncModeResponse {}
+
+message SetFailoverPausedRequest {
+  bool paused = 1;
+}
+
+message SetFailoverPausedResponse {}
 
 message SetSettingRequest {
   string name = 1;

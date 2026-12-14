@@ -266,6 +266,18 @@ impl Duties {
         let peers = inner.peer_statuses();
         let leader_age = now.saturating_sub(*self.leader_since.get_or_insert(now));
         let command = match &state.transition {
+            // Maintenance mode: no automatic failover or failback. Their timers start afresh
+            // on resume, so time spent paused never counts towards a failover.
+            None if state.failover_paused => {
+                self.phase_since = None;
+                self.detector = None;
+                self.failback_since = None;
+                self.watch_sync(inner, &state, &peers, now).or_else(|| {
+                    state
+                        .level_to_raise()
+                        .map(|level| Command::RaiseLevel { level })
+                })
+            }
             None => {
                 self.phase_since = None;
                 self.watch_primary(inner, &state, &peers, now)
@@ -465,7 +477,8 @@ fn failback_target(
 }
 
 /// Proposes the election result once every live data member has reported, or once the grace
-/// period has passed. A switchover waits up to the failover timeout for a live target.
+/// period has passed. A switchover waits up to the failover timeout for a live target, and so
+/// does a failover in maintenance mode for the live old primary.
 ///
 /// `age` is how long the collecting phase has lasted, `leader_age` how long this node has
 /// been the leader.
@@ -495,7 +508,13 @@ fn elect(
     let waiting = state.members.keys().any(|id| pending(*id));
     let target_pending = match t.kind {
         TransitionKind::Switchover { target } => pending(target) && state.is_electable(target),
-        TransitionKind::Failover => false,
+        // In maintenance mode the old primary is preferred (a restart in place): wait for its
+        // report as for a switchover's target. Its standbys report sooner, and it is usually
+        // the one that asked for this election right after restarting, before the leader saw
+        // a heartbeat from it again; so its liveness is not asked.
+        TransitionKind::Failover => {
+            state.failover_paused && !t.reports.contains_key(&t.from) && state.is_electable(t.from)
+        }
     };
     let ready = if target_pending {
         age >= timeout

@@ -185,6 +185,25 @@ fn set_sync_mode(mode: &str) {
     call_local(|mut c| async move { c.set_sync_mode(request).await });
 }
 
+/// Maintenance mode: no automatic failover or failback until `synod.resume()`, and a primary
+/// restarted in place takes office again instead of handing over to a standby. For planned
+/// work such as a minor upgrade of the primary.
+#[pg_extern]
+fn pause() {
+    set_failover_paused(true);
+}
+
+/// Ends maintenance mode.
+#[pg_extern]
+fn resume() {
+    set_failover_paused(false);
+}
+
+fn set_failover_paused(paused: bool) {
+    let request = pb::SetFailoverPausedRequest { paused };
+    call_local(|mut c| async move { c.set_failover_paused(request).await });
+}
+
 fn status() -> pb::GetStatusResponse {
     call_local(|mut c| async move { c.get_status(pb::GetStatusRequest {}).await })
 }
@@ -388,6 +407,7 @@ fn cluster_status() -> TableIterator<
         name!(sync_mode, Option<String>),
         name!(sync_degraded, bool),
         name!(level, i32),
+        name!(failover_paused, bool),
     ),
 > {
     let s = status();
@@ -421,6 +441,7 @@ fn cluster_status() -> TableIterator<
             }),
         s.sync.as_ref().is_some_and(|x| x.degraded),
         i32::try_from(s.cluster_level.max(1)).unwrap_or(i32::MAX),
+        s.failover_paused,
     ))
 }
 
