@@ -47,6 +47,7 @@ fn commands() -> Vec<Command> {
             cluster_id: "demo".into(),
             member: member(1, "dc1"),
             timeline: TimelineId(1),
+            upstream: None,
         },
         Command::AddMember(member(2, "dc2").with_role(Role::Learner).with_weight(70)),
         Command::RemoveMember { id: NodeId(4) },
@@ -101,6 +102,12 @@ fn commands() -> Vec<Command> {
             node: NodeId(2),
         },
         Command::CancelRestart,
+        Command::SetUpstream {
+            upstream: Some(cluster::Upstream {
+                conninfo: "host=upstream port=5432 user=replicator".into(),
+                slot: Some("dr".into()),
+            }),
+        },
         Command::SetSyncDegraded { degraded: true },
         Command::SetSetting {
             name: "work_mem".into(),
@@ -148,6 +155,7 @@ fn variant(command: &Command) -> &'static str {
         Command::RestartNext { .. } => "RestartNext",
         Command::RestartDone { .. } => "RestartDone",
         Command::CancelRestart => "CancelRestart",
+        Command::SetUpstream { .. } => "SetUpstream",
         Command::SetSyncDegraded { .. } => "SetSyncDegraded",
         Command::SetSetting { .. } => "SetSetting",
         Command::SetZone { .. } => "SetZone",
@@ -173,6 +181,7 @@ fn state() -> ClusterState {
         cluster_id: "demo".into(),
         member: member(1, "dc1"),
         timeline: TimelineId(1),
+        upstream: None,
     });
     apply(Command::AddMember(member(2, "dc2")));
     apply(Command::AddMember(member(3, "dc1").with_weight(80)));
@@ -266,7 +275,7 @@ fn level1_commands_still_read() {
     let commands = commands();
     let mut names: Vec<&str> = commands.iter().map(variant).collect();
     names.dedup();
-    assert_eq!(names.len(), 24, "one of every command, in the order above");
+    assert_eq!(names.len(), 25, "one of every command, in the order above");
     assert!(commands.iter().all(|c| c.min_level() == 1));
     check("commands.json", &commands);
 }

@@ -198,9 +198,22 @@ pub struct BootstrapRequest {
     /// The receiving node itself; must be a voter.
     #[prost(message, optional, tag="2")]
     pub member: ::core::option::Option<Member>,
-    /// Current timeline of the node's PostgreSQL, which must be a primary.
+    /// Current timeline of the node's PostgreSQL, which must be a primary; or, with upstream
+    /// set, a standby of that upstream, which then leads a standby cluster.
     #[prost(uint32, tag="3")]
     pub timeline: u32,
+    #[prost(message, optional, tag="4")]
+    pub upstream: ::core::option::Option<Upstream>,
+}
+/// Where a standby cluster's leader replicates from.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Upstream {
+    /// libpq conninfo, without application_name.
+    #[prost(string, tag="1")]
+    pub conninfo: ::prost::alloc::string::String,
+    /// A physical replication slot on the upstream for this cluster.
+    #[prost(string, optional, tag="2")]
+    pub slot: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BootstrapResponse {
@@ -239,6 +252,9 @@ pub struct GetStatusResponse {
     /// Unset when no rolling restart is in progress.
     #[prost(message, optional, tag="11")]
     pub restart: ::core::option::Option<RestartStatus>,
+    /// Set for a standby cluster: where its standby leader (the epoch's primary) replicates from.
+    #[prost(message, optional, tag="12")]
+    pub upstream: ::core::option::Option<Upstream>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RestartStatus {
@@ -414,6 +430,15 @@ pub struct CancelRestartRequest {
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CancelRestartResponse {
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetUpstreamRequest {
+    /// Unset turns the standby cluster into an ordinary one.
+    #[prost(message, optional, tag="1")]
+    pub upstream: ::core::option::Option<Upstream>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SetUpstreamResponse {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SetSettingRequest {

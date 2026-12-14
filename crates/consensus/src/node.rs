@@ -407,7 +407,23 @@ impl SynodNode {
         member: Member,
         timeline: TimelineId,
     ) -> Result<(), Error> {
-        self.inner.bootstrap(cluster_id, member, timeline).await
+        self.inner
+            .bootstrap(cluster_id, member, timeline, None)
+            .await
+    }
+
+    /// Initializes a standby cluster: this node, a standby of `upstream`, is its only member
+    /// and its standby leader.
+    pub async fn bootstrap_standby(
+        &self,
+        cluster_id: String,
+        member: Member,
+        timeline: TimelineId,
+        upstream: cluster::Upstream,
+    ) -> Result<(), Error> {
+        self.inner
+            .bootstrap(cluster_id, member, timeline, Some(upstream))
+            .await
     }
 
     /// Commits `command`, forwarding it to the leader if needed.
@@ -583,6 +599,7 @@ impl Inner {
         cluster_id: String,
         member: Member,
         timeline: TimelineId,
+        upstream: Option<cluster::Upstream>,
     ) -> Result<(), Error> {
         if member.id.0 != self.id {
             return Err(Error::Invalid(format!(
@@ -602,6 +619,7 @@ impl Inner {
             cluster_id,
             member,
             timeline,
+            upstream,
         })
         .await
     }

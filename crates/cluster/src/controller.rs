@@ -313,7 +313,8 @@ impl Controller {
         };
 
         // Accepting writes while not allowed to be primary: fence first, then shut down to demote.
-        if !obs.in_recovery && !self.may_be_primary(state, obs) {
+        // A standby cluster has no primary at all: its leader stays in recovery.
+        if !obs.in_recovery && (state.upstream.is_some() || !self.may_be_primary(state, obs)) {
             self.sync_applied = None;
             return vec![Action::Fence, Action::ShutdownForDemotion];
         }
@@ -322,6 +323,9 @@ impl Controller {
             Some(t) => self.plan_transition(state, t, obs),
             // The designated primary is in recovery, so it restarted (safe boot): request re-election
             // right away.
+            None if epoch.primary == self.me && state.upstream.is_some() => {
+                self.plan_standby_leader(state, obs)
+            }
             None if epoch.primary == self.me && obs.in_recovery => {
                 vec![Action::Propose(Command::BeginFailover {
                     term: state.latest_term().next(),
@@ -381,12 +385,46 @@ impl Controller {
         })]
     }
 
+    /// Standby cluster leader: stream from the upstream, and keep the slots of the members
+    /// that stream from here.
+    fn plan_standby_leader(&mut self, state: &ClusterState, obs: &LocalObservation) -> Vec<Action> {
+        self.sync_applied = None;
+        let (Some(upstream), Some(me)) = (state.upstream.as_ref(), state.members.get(&self.me))
+        else {
+            return Vec::new();
+        };
+        let desired = ManagedConf {
+            primary_conninfo: Some(render::upstream_conninfo(upstream, &me.name)),
+            primary_slot_name: upstream.slot.clone(),
+            ..self.base_conf(state, obs)
+        };
+        let mut actions = vec![Action::ReconcileSlots(self.peer_slots(state))];
+        if !conf_applied(obs, &desired) {
+            actions.push(Action::WriteManagedConf(desired));
+        }
+        actions
+    }
+
     fn plan_promotion(
         &mut self,
         state: &ClusterState,
         t: &Transition,
         obs: &LocalObservation,
     ) -> Vec<Action> {
+        if state.upstream.is_some() {
+            // A new standby leader takes over without promoting: it streams from the upstream
+            // once that is in effect, and stays on the upstream's timeline.
+            let mut actions = self.plan_standby_leader(state, obs);
+            if actions.len() == 1 && obs.in_recovery {
+                actions.push(Action::Propose(Command::Promoted {
+                    term: t.term,
+                    node: self.me,
+                    timeline: obs.position.timeline,
+                    history: obs.timeline_history.clone(),
+                }));
+            }
+            return actions;
+        }
         let Some(sync) = state.sync.as_ref() else {
             return Vec::new();
         };
@@ -692,6 +730,7 @@ mod tests {
     }
 
     fn follow_pg1(name: &str) -> ManagedConf {
+            replay_stalled: false,
         ManagedConf {
             primary_conninfo: Some(format!(
                 "host=10.0.0.1 port=5432 user=replicator application_name='{name}'"
@@ -1150,6 +1189,7 @@ mod tests {
         // Back after the restart, pg2 reports it, and then lets the record go.
         let back = LocalObservation {
             restarted_for: Some(1),
+            replay_stalled: false,
             ..following.clone()
         };
         assert_eq!(
@@ -1188,6 +1228,7 @@ mod tests {
                 term: Term(2),
                 target: NodeId(2),
             })
+            replay_stalled: false,
             .unwrap();
         assert_eq!(
             Controller::new(NodeId(1)).plan(&switching, &obs),
@@ -1206,6 +1247,112 @@ mod tests {
         assert_eq!(
             Controller::new(NodeId(1)).plan(&s, &primary_obs(&s, 10)),
             vec![Action::ShutdownForRestart { id: 1 }]
+        );
+    }
+
+    fn standby_cluster() -> ClusterState {
+        let mut s = ClusterState::new();
+        s.apply(Command::Bootstrap {
+            cluster_id: "dr".into(),
+            member: crate::state::tests::member(1),
+            timeline: TimelineId(1),
+            upstream: Some(crate::Upstream {
+                conninfo: "host=upstream port=5432 user=replicator".into(),
+                slot: Some("dr".into()),
+            }),
+        })
+        .unwrap();
+        for id in [2, 3] {
+            s.apply(Command::AddMember(crate::state::tests::member(id)))
+                .unwrap();
+        }
+        s
+    }
+
+    fn leading(name: &str) -> ManagedConf {
+        ManagedConf {
+            primary_conninfo: Some(format!(
+                "host=upstream port=5432 user=replicator application_name='{name}'"
+            )),
+            primary_slot_name: Some("dr".into()),
+            ..ManagedConf::default()
+        }
+    }
+
+    #[test]
+    fn standby_leader_streams_from_the_upstream_and_others_from_it() {
+        let s = standby_cluster();
+        // The leader stays in recovery: it neither asks for an election nor promotes.
+        let actions = Controller::new(NodeId(1)).plan(&s, &standby_obs(10));
+        let slots: BTreeSet<String> = ["synod_pg_2".into(), "synod_pg_3".into()].into();
+        assert_eq!(
+            actions,
+            vec![
+                Action::ReconcileSlots(slots.clone()),
+                Action::WriteManagedConf(leading("pg1"))
+            ]
+        );
+        let applied = with_conf(standby_obs(10), Some(leading("pg1")));
+        assert_eq!(
+            Controller::new(NodeId(1)).plan(&s, &applied),
+            vec![Action::ReconcileSlots(slots)]
+        );
+        // The others cascade from it as from a primary.
+        assert_eq!(
+            Controller::new(NodeId(2)).plan(&s, &standby_obs(10)),
+            vec![Action::WriteManagedConf(follow_pg1("pg2"))]
+        );
+        // A writable member in a standby cluster is fenced, the leader too.
+        let writable = LocalObservation {
+            in_recovery: false,
+            lease_valid: true,
+            ..standby_obs(10)
+        };
+        assert_eq!(
+            Controller::new(NodeId(1)).plan(&s, &writable),
+            vec![Action::Fence, Action::ShutdownForDemotion]
+        );
+    }
+
+    #[test]
+    fn new_standby_leader_takes_over_without_promoting() {
+        let mut s = standby_cluster();
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(2),
+            position: pos(50),
+        })
+        .unwrap();
+        let crate::Decision::Elect { winner, expected } = crate::decide(&s) else {
+            panic!("no election");
+        };
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner,
+            expected,
+        })
+        .unwrap();
+        assert_eq!(winner, NodeId(2));
+        let mut c = Controller::new(NodeId(2));
+        let actions = c.plan(&s, &standby_obs(50));
+        assert!(
+            actions.contains(&Action::WriteManagedConf(leading("pg2"))),
+            "{actions:?}"
+        );
+        assert!(!actions.iter().any(|a| matches!(a, Action::Promote)));
+        let applied = with_conf(standby_obs(50), Some(leading("pg2")));
+        let actions = c.plan(&s, &applied);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                Action::Propose(Command::Promoted {
+                    node: NodeId(2),
+                    timeline: TimelineId(1),
+                    ..
+                })
+            )),
+            "{actions:?}"
         );
     }
 
@@ -1327,3 +1474,9 @@ mod tests {
         );
     }
 }
+        // Unless replay stalled on an incomplete record that will never arrive.
+        let stalled = LocalObservation {
+            replay_stalled: true,
+            ..obs.clone()
+        };
+        assert!(c.plan(&s, &stalled).contains(&Action::Promote));

@@ -156,6 +156,7 @@ impl World {
                 cluster_id: "sim".into(),
                 member: member(0),
                 timeline: TimelineId(1),
+                upstream: None,
             })
             .unwrap();
         for i in 1..n {
@@ -409,6 +410,7 @@ impl World {
             restarted_for: None,
             replay_stalled: false,
         };
+            replay_stalled: false,
         for action in self.controllers[p].plan(&self.brain, &obs) {
             match action {
                 Action::WriteManagedConf(conf) => {

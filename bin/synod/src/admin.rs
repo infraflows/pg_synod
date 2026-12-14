@@ -8,7 +8,7 @@ use protocol::synod::v1 as pb;
 use protocol::synod::v1::admin_service_client::AdminServiceClient;
 
 /// The commands this module handles; see [`run`].
-pub const COMMANDS: [&str; 13] = [
+pub const COMMANDS: [&str; 15] = [
     "switch-over",
     "pause",
     "resume",
@@ -22,6 +22,8 @@ pub const COMMANDS: [&str; 13] = [
     "set-zone",
     "set-zone-priority",
     "remove-member",
+    "set-upstream",
+    "promote-cluster",
 ];
 
 /// How a command failed, and the exit code that goes with it.
@@ -66,6 +68,8 @@ pub struct Options {
     pub cancel: bool,
     /// set-zone-priority: failback delay in milliseconds; 0 or absent turns failback off.
     pub failback_after_ms: Option<u64>,
+    /// set-upstream: a physical replication slot on the upstream.
+    pub slot: Option<String>,
     /// Positional arguments.
     pub args: Vec<String>,
 }
@@ -84,6 +88,7 @@ impl Options {
         };
         match arg {
             "--target" => self.target = Some(value()?),
+            "--slot" => self.slot = Some(value()?),
             "--no-wait" => self.no_wait = true,
             "--all" => self.all = true,
             "--cancel" => self.cancel = true,
@@ -235,7 +240,10 @@ pub fn check(command: &str, options: &Options) -> Result<(), Failure> {
                 .map(|_| ())
                 .ok_or_else(|| Failure::Usage("--target is required".into()))
         }
-        "pause" | "resume" | "restart" => positional(options, 0, "no arguments").map(|_| ()),
+        "pause" | "resume" | "restart" | "promote-cluster" => {
+            positional(options, 0, "no arguments").map(|_| ())
+        }
+        "set-upstream" => positional(options, 1, "the upstream conninfo").map(|_| ()),
         "set" => positional(options, 2, "a setting name and a value").map(|_| ()),
         "reset" | "remove-member" => positional(options, 1, "one argument").map(|_| ()),
         "set-sync-mode" => {
@@ -278,6 +286,19 @@ pub fn run(command: &str, options: &Options, session: &mut Session) -> Result<St
             })
         }
         "restart" => restart(options, session),
+        "set-upstream" | "promote-cluster" => {
+            let upstream = (command == "set-upstream").then(|| pb::Upstream {
+                conninfo: args[0].clone(),
+                slot: options.slot.clone(),
+            });
+            let request = pb::SetUpstreamRequest { upstream };
+            session.call(|mut c| async move { c.set_upstream(request).await })?;
+            Ok(if command == "set-upstream" {
+                format!("the standby leader now replicates from {}", args[0])
+            } else {
+                "the cluster no longer follows its upstream; a primary is being elected".into()
+            })
+        }
         "set" | "reset" => {
             let request = pb::SetSettingRequest {
                 name: args[0].clone(),

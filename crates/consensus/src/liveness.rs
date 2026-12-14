@@ -335,8 +335,9 @@ impl Duties {
             self.detector = Some((key, FailureDetector::new(&inner.lease_config, now)));
         }
         let (_, detector) = self.detector.as_mut()?;
+        // A standby cluster's leader is alive while it reports, though in recovery.
         if let Some((age, status)) = peers.get(&epoch.primary.0)
-            && !status.in_recovery
+            && (!status.in_recovery || state.upstream.is_some())
         {
             detector.observe(now.saturating_sub(*age));
         }
@@ -363,7 +364,7 @@ impl Duties {
     ) -> Option<Command> {
         let timeout = inner.lease_config.failover_timeout_ms;
         let epoch = state.epoch.as_ref()?;
-        if state.sync_mode != SyncMode::Relaxed {
+        if state.sync_mode != SyncMode::Relaxed || state.upstream.is_some() {
             self.sync_unavailable_since = None;
             return None;
         }
@@ -522,7 +523,7 @@ fn watch_restart(
                 .filter(|m| m.role.has_data())
                 .all(|m| {
                     if Some(m.id) == primary {
-                        fresh(m.id).is_some_and(|s| !s.in_recovery)
+                        fresh(m.id).is_some_and(|s| !s.in_recovery || state.upstream.is_some())
                     } else {
                         streaming(m.id)
                     }

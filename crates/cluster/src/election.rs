@@ -55,8 +55,10 @@ pub fn decide(state: &ClusterState) -> Decision {
     }
 
     let reporters: BTreeSet<NodeId> = t.reports.keys().copied().collect();
-    // When the old primary itself reports, its WAL is a superset of every commit.
-    if !reporters.contains(&t.from) {
+    // When the old primary itself reports, its WAL is a superset of every commit. A standby
+    // cluster commits nothing of its own, so it needs no coverage: the leader waits for the
+    // live members' reports and the most advanced one leads, catching up from the upstream.
+    if !reporters.contains(&t.from) && state.upstream.is_none() {
         let gaps: Vec<CoverageGap> = sync
             .active()
             .filter(|c| !c.is_covered_by(&reporters))

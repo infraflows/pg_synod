@@ -69,6 +69,15 @@ pub fn primary_conninfo(primary: &Member, self_name: &str, dbname: Option<&str>)
     conninfo
 }
 
+/// primary_conninfo for a standby cluster's leader streaming from its upstream.
+pub fn upstream_conninfo(upstream: &crate::Upstream, self_name: &str) -> String {
+    format!(
+        "{} application_name={}",
+        upstream.conninfo.trim(),
+        quote_conninfo_value(self_name)
+    )
+}
+
 /// Renders a comma-separated list of the members' replication slots.
 pub fn slot_list(ids: &BTreeSet<NodeId>, members: &BTreeMap<NodeId, Member>) -> String {
     let slots: Vec<String> = ids

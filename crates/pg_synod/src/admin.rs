@@ -84,12 +84,24 @@ fn member_id(id: i64) -> u64 {
     u64::try_from(id).unwrap_or_else(|_| error!("pg_synod: member id must not be negative"))
 }
 
-/// Initializes a new cluster with this node as its only member and primary.
+/// Initializes a new cluster with this node as its only member and primary. With `upstream`,
+/// a standby cluster instead: this node, a standby copied from that upstream (synod clone
+/// --source), leads it as its standby leader and keeps replicating from the upstream, through
+/// `upstream_slot` if given.
 #[pg_extern]
-fn bootstrap() -> String {
+fn bootstrap(
+    upstream: default!(Option<&str>, "NULL"),
+    upstream_slot: default!(Option<&str>, "NULL"),
+) -> String {
     let obs = observe::observe();
-    if obs.in_recovery {
-        error!("pg_synod: bootstrap must run on a primary, but this server is in recovery");
+    match (upstream, obs.in_recovery) {
+        (None, true) => {
+            error!("pg_synod: bootstrap must run on a primary, but this server is in recovery")
+        }
+        (Some(_), false) => error!(
+            "pg_synod: a standby cluster is bootstrapped on a standby of its upstream, but this server is not in recovery"
+        ),
+        _ => {}
     }
     let member = guc::self_member(Role::Voter).unwrap_or_else(|e| error!("pg_synod: {e}"));
     let cluster_id = guc::group_name();
@@ -100,9 +112,40 @@ fn bootstrap() -> String {
         cluster_id: cluster_id.clone(),
         member: Some(member.into()),
         timeline: obs.position.timeline.0,
+        upstream: upstream.map(|conninfo| pb::Upstream {
+            conninfo: conninfo.to_owned(),
+            slot: upstream_slot.map(str::to_owned),
+        }),
     };
     call_local(|mut c| async move { c.bootstrap(request).await });
-    format!("bootstrapped cluster {cluster_id:?} with this node as primary")
+    if upstream.is_some() {
+        format!("bootstrapped standby cluster {cluster_id:?} with this node as standby leader")
+    } else {
+        format!("bootstrapped cluster {cluster_id:?} with this node as primary")
+    }
+}
+
+/// Standby cluster: replicate from another upstream, e.g. after the upstream cluster's
+/// primary moved behind a different address.
+#[pg_extern]
+fn set_upstream(conninfo: &str, slot: default!(Option<&str>, "NULL")) {
+    let request = pb::SetUpstreamRequest {
+        upstream: Some(pb::Upstream {
+            conninfo: conninfo.to_owned(),
+            slot: slot.map(str::to_owned),
+        }),
+    };
+    call_local(|mut c| async move { c.set_upstream(request).await });
+}
+
+/// Disaster recovery: turns this standby cluster into an ordinary one. It stops replicating
+/// from the upstream, and its standby leader (or the most advanced member) is promoted. The
+/// upstream cluster is not told: make sure applications no longer write there.
+#[pg_extern]
+fn promote_cluster() -> String {
+    let request = pb::SetUpstreamRequest { upstream: None };
+    call_local(|mut c| async move { c.set_upstream(request).await });
+    "the cluster no longer follows its upstream; a primary is being elected".to_owned()
 }
 
 /// Joins this node to an existing cluster through `seed` or, by default, `synod.seeds`.
@@ -462,6 +505,7 @@ fn cluster_status() -> TableIterator<
         name!(failover_paused, bool),
         name!(restart_current, Option<String>),
         name!(restart_remaining, Option<Vec<String>>),
+        name!(upstream, Option<String>),
     ),
 > {
     let s = status();
@@ -514,6 +558,7 @@ fn cluster_status() -> TableIterator<
         s.failover_paused,
         restart_current,
         restart_remaining,
+        s.upstream.map(|u| u.conninfo),
     ))
 }
 

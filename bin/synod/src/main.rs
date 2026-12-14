@@ -78,6 +78,11 @@ time, 2 bad usage, 3 unreachable:
   set-zone <member> <zone>    ('' for none)
   set-zone-priority <zone>[,<zone>...] [--failback-after <ms>]    ('' for none)
   remove-member <member>
+  set-upstream <conninfo> [--slot <slot>]
+              standby cluster: replicate from another upstream
+  promote-cluster
+              standby cluster: stop following the upstream and elect a primary (disaster
+              recovery; the upstream cluster is not told)
 
 SECURITY: [--tls-ca <file> --tls-cert <file> --tls-key <file>] [--auth-secret-file <file>]
               mutual TLS with the cluster, and the cluster secret file; with -D,

@@ -97,6 +97,24 @@ pub fn sync_mode_from_i32(value: i32) -> Result<cluster::SyncMode, ConvertError>
     }
 }
 
+impl From<cluster::Upstream> for pb::Upstream {
+    fn from(u: cluster::Upstream) -> Self {
+        pb::Upstream {
+            conninfo: u.conninfo,
+            slot: u.slot,
+        }
+    }
+}
+
+impl From<pb::Upstream> for cluster::Upstream {
+    fn from(u: pb::Upstream) -> Self {
+        cluster::Upstream {
+            conninfo: u.conninfo,
+            slot: u.slot.filter(|s| !s.is_empty()),
+        }
+    }
+}
+
 impl From<cluster::Member> for pb::Member {
     fn from(m: cluster::Member) -> Self {
         pb::Member {

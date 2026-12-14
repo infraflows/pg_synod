@@ -40,6 +40,8 @@ pub struct StatusView {
     pub failover_paused: bool,
     /// The rolling restart in progress.
     pub restart: Option<RestartView>,
+    /// Standby cluster: the conninfo its standby leader replicates from.
+    pub upstream: Option<String>,
     pub health: Health,
 }
 
@@ -113,12 +115,14 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             .unwrap_or_else(|| format!("node {id}"))
     };
     let primary_id = status.epoch.map(|e| e.primary_id);
+    // A standby cluster's epoch primary is its standby leader, in recovery.
+    let standby_cluster = status.upstream.is_some();
     let primary_position = status
         .members
         .iter()
         .find(|m| m.member.as_ref().map(|x| x.id) == primary_id)
         .and_then(|m| m.status.as_ref())
-        .filter(|s| !s.in_recovery)
+        .filter(|s| !s.in_recovery || standby_cluster)
         .and_then(|s| s.position);
 
     let mut problems = Vec::new();
@@ -168,6 +172,7 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
         let state = match (role, reachable) {
             (Some(cluster::Role::Witness), _) => "witness",
             (_, None) => "unreachable",
+            (_, Some(s)) if is_primary && standby_cluster && s.in_recovery => "standby-leader",
             (_, Some(s)) if !s.in_recovery && is_primary => "primary",
             (_, Some(s)) if !s.in_recovery => "read-write",
             (_, Some(s)) if s.wal_receiver_streaming => "streaming",
@@ -185,6 +190,12 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
                 "standby" => problems.push(format!("{} is not streaming", m.name)),
                 "read-write" => {
                     problems.push(format!("{} accepts writes but is not the primary", m.name))
+                }
+                "standby-leader" if !reachable.is_some_and(|s| s.wal_receiver_streaming) => {
+                    problems.push(format!(
+                        "standby leader {} is not streaming from the upstream",
+                        m.name
+                    ))
                 }
                 _ => {}
             }
@@ -302,6 +313,10 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             .map(|m| m.name.clone())
             .collect(),
         failover_paused: status.failover_paused,
+        upstream: status.upstream.as_ref().map(|u| match &u.slot {
+            Some(slot) => format!("{} (slot {slot})", u.conninfo),
+            None => u.conninfo.clone(),
+        }),
         restart: status.restart.as_ref().map(|r| RestartView {
             current: (r.current_id != 0).then(|| name(r.current_id)),
             remaining: r.remaining_ids.iter().map(|id| name(*id)).collect(),
@@ -367,6 +382,9 @@ pub fn render_text(view: &StatusView) -> String {
                 let _ = writeln!(out, "            reported {member} at {position}");
             }
         }
+    }
+    if let Some(upstream) = &view.upstream {
+        let _ = writeln!(out, "upstream    {upstream}   [standby cluster]");
     }
     if view.failover_paused {
         let _ = writeln!(out, "maintenance automatic failover paused");
@@ -666,6 +684,7 @@ mod tests {
             zone_priority: None,
             failover_paused: false,
             restart: None,
+            upstream: None,
             cluster_level: 1,
         }
     }
@@ -776,6 +795,30 @@ mod tests {
             v.health
         );
         assert!(render_text(&v).contains("[relaxed, degraded]"));
+    }
+
+    #[test]
+    fn standby_cluster_leader_is_not_a_primary_in_recovery() {
+        let mut s = healthy();
+        s.upstream = Some(pb::Upstream {
+            conninfo: "host=upstream".into(),
+            slot: Some("dr".into()),
+        });
+        s.members[0].status = Some(node(true, true, 3, 1_000));
+        let v = view(&s);
+        assert!(v.health.healthy, "{:?}", v.health);
+        assert_eq!(v.members[0].state, "standby-leader");
+        assert_eq!(v.members[1].lag_bytes, Some(100), "lag behind the leader");
+        assert!(
+            render_text(&v).contains("upstream    host=upstream (slot dr)   [standby cluster]")
+        );
+
+        s.members[0].status = Some(node(true, false, 3, 1_000));
+        let v = view(&s);
+        assert_eq!(
+            v.health.problems,
+            ["standby leader pg1 is not streaming from the upstream"]
+        );
     }
 
     #[test]

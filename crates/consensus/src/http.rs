@@ -9,6 +9,7 @@
 //! | `/read-only` | either of the above |
 //! | `/sync`, `/synchronous` | a streaming standby in the current sync quorum |
 //! | `/async`, `/asynchronous` | a streaming standby outside it |
+//! | `/standby-leader` | this node is a standby cluster's settled leader, streaming from its upstream |
 //! | `/health` | PostgreSQL is up and reporting; on a witness, Raft knows a leader |
 //! | `/`, `/status` | always |
 //! | `/metrics` | always: Prometheus metrics, see the `metrics` module |
@@ -277,6 +278,7 @@ async fn answer(inner: &Inner, path: &str, query: &str) -> Reply {
         "/read-only" => view.is_primary() || replica_within_lag,
         "/sync" | "/synchronous" => replica_within_lag && view.in_sync_quorum(),
         "/async" | "/asynchronous" => replica_within_lag && !view.in_sync_quorum(),
+        "/standby-leader" | "/standby_leader" => view.is_standby_leader(),
         "/health" => view.is_healthy(),
         _ => return Reply::error(404, "no such endpoint"),
     };
@@ -317,6 +319,20 @@ impl View {
                 .epoch
                 .as_ref()
                 .is_some_and(|e| e.primary == self.me)
+    }
+
+    fn is_standby_leader(&self) -> bool {
+        self.state.upstream.is_some()
+            && self.state.transition.is_none()
+            && self
+                .state
+                .epoch
+                .as_ref()
+                .is_some_and(|e| e.primary == self.me)
+            && self
+                .local
+                .as_ref()
+                .is_some_and(|s| s.in_recovery && s.wal_receiver_streaming)
     }
 
     fn is_replica(&self) -> bool {
@@ -386,6 +402,7 @@ impl View {
                 "transition": self.state.transition.is_some(),
                 "raft_leader": self.raft_leader,
                 "failover_paused": self.state.failover_paused,
+                "standby_cluster": self.state.upstream.is_some(),
             },
         })
     }

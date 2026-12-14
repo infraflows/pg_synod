@@ -30,6 +30,7 @@ fn state() -> ClusterState {
         cluster_id: "demo".into(),
         member: member(1),
         timeline: TimelineId(1),
+        upstream: None,
     });
     apply(Command::AddMember(member(2)));
     apply(Command::AddMember(member(3)));
@@ -68,6 +69,7 @@ fn observation(in_recovery: bool) -> LocalObservation {
         restarted_for: None,
         replay_stalled: false,
     }
+        replay_stalled: false,
 }
 
 /// The managed.conf member `id` writes first.

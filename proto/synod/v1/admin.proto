@@ -31,6 +31,9 @@ service AdminService {
   // primary after a switchover to a restarted standby. Returns the order.
   rpc BeginRestart(BeginRestartRequest) returns (BeginRestartResponse);
   rpc CancelRestart(CancelRestartRequest) returns (CancelRestartResponse);
+  // Standby cluster: change the upstream the standby leader replicates from, or, with no
+  // upstream, turn the cluster into an ordinary one (disaster recovery).
+  rpc SetUpstream(SetUpstreamRequest) returns (SetUpstreamResponse);
   // Sets or removes a cluster-wide PostgreSQL setting, which every data member writes into
   // its managed.conf if its server accepts the value.
   rpc SetSetting(SetSettingRequest) returns (SetSettingResponse);
@@ -43,8 +46,18 @@ message BootstrapRequest {
   string cluster_id = 1;
   // The receiving node itself; must be a voter.
   Member member = 2;
-  // Current timeline of the node's PostgreSQL, which must be a primary.
+  // Current timeline of the node's PostgreSQL, which must be a primary; or, with upstream
+  // set, a standby of that upstream, which then leads a standby cluster.
   uint32 timeline = 3;
+  Upstream upstream = 4;
+}
+
+// Where a standby cluster's leader replicates from.
+message Upstream {
+  // libpq conninfo, without application_name.
+  string conninfo = 1;
+  // A physical replication slot on the upstream for this cluster.
+  optional string slot = 2;
 }
 
 message BootstrapResponse {}
@@ -70,6 +83,8 @@ message GetStatusResponse {
   bool failover_paused = 10;
   // Unset when no rolling restart is in progress.
   RestartStatus restart = 11;
+  // Set for a standby cluster: where its standby leader (the epoch's primary) replicates from.
+  Upstream upstream = 12;
 }
 
 message RestartStatus {
@@ -198,6 +213,13 @@ message BeginRestartResponse {
 message CancelRestartRequest {}
 
 message CancelRestartResponse {}
+
+message SetUpstreamRequest {
+  // Unset turns the standby cluster into an ordinary one.
+  Upstream upstream = 1;
+}
+
+message SetUpstreamResponse {}
 
 message SetSettingRequest {
   string name = 1;

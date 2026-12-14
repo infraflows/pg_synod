@@ -80,6 +80,10 @@ pub enum Command {
         cluster_id: String,
         member: Member,
         timeline: TimelineId,
+        /// A standby cluster: `member` is a standby of this upstream and leads the cluster as
+        /// its standby leader. See [`Upstream`].
+        #[serde(default)]
+        upstream: Option<Upstream>,
     },
     AddMember(Member),
     /// Only non-voters outside every active sync config can be removed: demote to learner first,
@@ -154,6 +158,12 @@ pub enum Command {
         node: NodeId,
     },
     CancelRestart,
+    /// Standby cluster: change where the standby leader replicates from, or with `None` turn
+    /// the cluster into an ordinary one (disaster recovery): the standby leader is then
+    /// elected again and promoted. An ordinary cluster cannot become a standby cluster.
+    SetUpstream {
+        upstream: Option<Upstream>,
+    },
     /// Relaxed mode only: run without synchronous standbys (or again with them). Proposed by
     /// the leader when none of the primary's sync standbys is available, and when one is back.
     SetSyncDegraded {
@@ -205,6 +215,7 @@ impl Command {
             | Command::RestartNext { .. }
             | Command::RestartDone { .. }
             | Command::CancelRestart
+            | Command::SetUpstream { .. }
             | Command::SetSyncDegraded { .. }
             | Command::SetSetting { .. }
             | Command::SetZone { .. }
@@ -299,6 +310,10 @@ pub enum ApplyError {
     NothingToRestart,
     #[error("member {0} is not the one restarting now")]
     NotRestarting(NodeId),
+    #[error("an ordinary cluster cannot become a standby cluster")]
+    NotStandbyCluster,
+    #[error("the upstream conninfo must not be empty")]
+    EmptyUpstream,
 }
 
 /// One timeline switch made by a promotion.
@@ -339,6 +354,24 @@ pub struct ClusterState {
     /// Id of the latest rolling restart.
     #[serde(default)]
     pub restart_seq: u64,
+    /// Standby cluster: where the standby leader replicates from; `None` for an ordinary
+    /// cluster.
+    #[serde(default)]
+    pub upstream: Option<Upstream>,
+}
+
+/// The upstream of a standby cluster, typically the primary of another pg_synod cluster in
+/// another region. The cluster's epoch primary is then a standby leader: it stays in recovery
+/// and streams from the upstream, and the other members stream from it. Failover moves the
+/// standby leader role without a promotion; [`Command::SetUpstream`] with `None` promotes
+/// the cluster for disaster recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upstream {
+    /// libpq conninfo of the upstream server, without application_name.
+    pub conninfo: String,
+    /// A physical replication slot on the upstream for this cluster, if one was created.
+    #[serde(default)]
+    pub slot: Option<String>,
 }
 
 /// A rolling restart: data members restart one at a time, standbys first and the primary
@@ -457,6 +490,10 @@ impl ClusterState {
     /// an ancestor up to that end is shared; WAL beyond it, or on a timeline outside the chain
     /// (an abandoned branch, or a timeline newer than the current one), is not.
     pub fn is_diverged(&self, position: WalPosition) -> bool {
+        // A standby cluster follows its upstream's history, which it does not record.
+        if self.upstream.is_some() {
+            return false;
+        }
         let Some(epoch) = &self.epoch else {
             return false;
         };
@@ -496,7 +533,14 @@ impl ClusterState {
                 cluster_id,
                 member,
                 timeline,
+                upstream,
             } => {
+                if upstream
+                    .as_ref()
+                    .is_some_and(|u| u.conninfo.trim().is_empty())
+                {
+                    return Err(ApplyError::EmptyUpstream);
+                }
                 if self.cluster_id.is_some() {
                     return Err(ApplyError::AlreadyBootstrapped);
                 }
@@ -518,6 +562,7 @@ impl ClusterState {
                     &self.members,
                 )));
                 self.cluster_id = Some(cluster_id);
+                self.upstream = upstream;
             }
             Command::AddMember(member) => {
                 self.require_stable()?;
@@ -663,6 +708,9 @@ impl ClusterState {
                 let sync = self.sync.as_mut().ok_or(ApplyError::NotBootstrapped)?;
                 let version = sync.current.version + 1;
                 sync.transition_to(SyncConfig::for_primary(version, winner, &self.members));
+                if self.upstream.is_some() {
+                    sync.unconfirmed.clear();
+                }
                 self.transition_mut(term)?.phase = Phase::Promoting { winner, expected };
             }
             Command::Promoted {
@@ -682,6 +730,24 @@ impl ClusterState {
                 };
                 if winner != node {
                     return Err(ApplyError::WrongPhase);
+                }
+                if self.upstream.is_some() {
+                    // A standby leader takes over without promoting: it stays on the
+                    // upstream's history, which may have moved on to a newer timeline.
+                    if timeline < current {
+                        return Err(ApplyError::TimelineNotAdvanced {
+                            current,
+                            got: timeline,
+                        });
+                    }
+                    self.epoch = Some(Epoch {
+                        primary: node,
+                        term,
+                        timeline,
+                    });
+                    self.transition = None;
+                    self.timeline_history = history;
+                    return Ok(());
                 }
                 if timeline <= current {
                     return Err(ApplyError::TimelineNotAdvanced {
@@ -809,6 +875,21 @@ impl ClusterState {
                     return Err(ApplyError::NoSuchRestart(self.restart_seq));
                 }
             }
+            Command::SetUpstream { upstream } => {
+                if self.cluster_id.is_none() {
+                    return Err(ApplyError::NotBootstrapped);
+                }
+                if self.upstream.is_none() {
+                    return Err(ApplyError::NotStandbyCluster);
+                }
+                if upstream
+                    .as_ref()
+                    .is_some_and(|u| u.conninfo.trim().is_empty())
+                {
+                    return Err(ApplyError::EmptyUpstream);
+                }
+                self.upstream = upstream;
+            }
             Command::SetFailoverPaused { paused } => {
                 if self.cluster_id.is_none() {
                     return Err(ApplyError::NotBootstrapped);
@@ -910,6 +991,10 @@ impl ClusterState {
         // Degrading is an ordinary config change: the old config stays unconfirmed until the
         // primary runs the new one, so commits made under it are still covered.
         sync.transition_to(next);
+        // A standby cluster commits nothing of its own: there is nothing to cover.
+        if self.upstream.is_some() {
+            sync.unconfirmed.clear();
+        }
     }
 }
 
@@ -933,6 +1018,7 @@ pub(crate) mod tests {
             cluster_id: "test".into(),
             member: member(1),
             timeline: TimelineId(1),
+            upstream: None,
         })
         .unwrap();
         for id in 2..=n {
@@ -1402,6 +1488,73 @@ pub(crate) mod tests {
             (Term(3), NodeId(2), Phase::Collecting)
         );
         assert!(t.reports.is_empty());
+    }
+
+    #[test]
+    fn standby_cluster_moves_its_leader_without_promoting() {
+        let upstream = Upstream {
+            conninfo: "host=upstream port=5432 user=replicator".into(),
+            slot: None,
+        };
+        let mut s = ClusterState::new();
+        s.apply(Command::Bootstrap {
+            cluster_id: "dr".into(),
+            member: member(1),
+            timeline: TimelineId(3),
+            upstream: Some(upstream.clone()),
+        })
+        .unwrap();
+        for id in [2, 3] {
+            s.apply(Command::AddMember(member(id))).unwrap();
+        }
+        assert!(
+            s.sync.as_ref().unwrap().unconfirmed.is_empty(),
+            "nothing to cover"
+        );
+        // The upstream's history is not this cluster's to judge.
+        assert!(!s.is_diverged(pos(100)));
+
+        // The standby leader fails: one report suffices, and the most advanced member leads
+        // on the timeline the upstream is on, which may have moved on.
+        s.apply(Command::BeginFailover { term: Term(2) }).unwrap();
+        s.apply(Command::ReportFrozen {
+            term: Term(2),
+            node: NodeId(3),
+            position: WalPosition {
+                timeline: TimelineId(4),
+                lsn: Lsn(500),
+            },
+        })
+        .unwrap();
+        let Decision::Elect { winner, expected } = decide(&s) else {
+            panic!("{:?}", decide(&s));
+        };
+        assert_eq!(winner, NodeId(3));
+        s.apply(Command::Elect {
+            term: Term(2),
+            winner,
+            expected,
+        })
+        .unwrap();
+        s.apply(Command::Promoted {
+            term: Term(2),
+            node: NodeId(3),
+            timeline: TimelineId(4),
+            history: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(s.epoch.as_ref().unwrap().primary, NodeId(3));
+        assert_eq!(s.epoch.as_ref().unwrap().timeline, TimelineId(4));
+
+        // Disaster recovery: the cluster becomes an ordinary one, and cannot go back.
+        s.apply(Command::SetUpstream { upstream: None }).unwrap();
+        assert_eq!(s.upstream, None);
+        assert_eq!(
+            s.apply(Command::SetUpstream {
+                upstream: Some(upstream)
+            }),
+            Err(ApplyError::NotStandbyCluster)
+        );
     }
 
     #[test]

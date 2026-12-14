@@ -200,8 +200,9 @@ impl AdminService for AdminServer {
         let request = request.into_inner();
         let member = member_from(request.member)?;
         let timeline = cluster::TimelineId(request.timeline);
+        let upstream = request.upstream.map(cluster::Upstream::from);
         self.0
-            .bootstrap(request.cluster_id, member, timeline)
+            .bootstrap(request.cluster_id, member, timeline, upstream)
             .await?;
         Ok(Response::new(pb::BootstrapResponse {}))
     }
@@ -387,6 +388,15 @@ impl AdminService for AdminServer {
         }))
     }
 
+    async fn set_upstream(
+        &self,
+        request: Request<pb::SetUpstreamRequest>,
+    ) -> Result<Response<pb::SetUpstreamResponse>, Status> {
+        let upstream = request.into_inner().upstream.map(cluster::Upstream::from);
+        self.0.propose(Command::SetUpstream { upstream }).await?;
+        Ok(Response::new(pb::SetUpstreamResponse {}))
+    }
+
     async fn cancel_restart(
         &self,
         _request: Request<pb::CancelRestartRequest>,
@@ -460,6 +470,7 @@ pub fn status_response(
         raft_leader_id: raft_leader.unwrap_or(0),
         cluster_level: state.level(),
         failover_paused: state.failover_paused,
+        upstream: state.upstream.clone().map(pb::Upstream::from),
         restart: state.restart.as_ref().map(|r| pb::RestartStatus {
             id: r.id,
             remaining_ids: r.remaining.iter().map(|id| id.0).collect(),

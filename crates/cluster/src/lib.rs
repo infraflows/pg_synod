@@ -29,7 +29,7 @@ pub use election::{BlockReason, CoverageGap, Decision, decide};
 pub use member::{AdminState, Member, Role};
 pub use state::{
     ApplyError, ClusterState, Command, Epoch, LEVEL, Phase, RollingRestart, SyncMode,
-    TimelineSwitch, Transition, TransitionKind, ZonePriority,
+    TimelineSwitch, Transition, TransitionKind, Upstream, ZonePriority,
 };
 pub use sync::{SyncConfig, SyncState};
 pub use types::{Lsn, NodeId, Term, TimelineId, WalPosition};

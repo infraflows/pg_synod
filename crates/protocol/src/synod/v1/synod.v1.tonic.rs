@@ -378,6 +378,30 @@ pub mod admin_service_client {
                 .insert(GrpcMethod::new("synod.v1.AdminService", "CancelRestart"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn set_upstream(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SetUpstreamRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SetUpstreamResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/synod.v1.AdminService/SetUpstream",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("synod.v1.AdminService", "SetUpstream"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn set_setting(
             &mut self,
             request: impl tonic::IntoRequest<super::SetSettingRequest>,
@@ -544,6 +568,13 @@ pub mod admin_service_server {
             request: tonic::Request<super::CancelRestartRequest>,
         ) -> std::result::Result<
             tonic::Response<super::CancelRestartResponse>,
+            tonic::Status,
+        >;
+        async fn set_upstream(
+            &self,
+            request: tonic::Request<super::SetUpstreamRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SetUpstreamResponse>,
             tonic::Status,
         >;
         async fn set_setting(
@@ -1167,6 +1198,51 @@ pub mod admin_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = CancelRestartSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/synod.v1.AdminService/SetUpstream" => {
+                    #[allow(non_camel_case_types)]
+                    struct SetUpstreamSvc<T: AdminService>(pub Arc<T>);
+                    impl<
+                        T: AdminService,
+                    > tonic::server::UnaryService<super::SetUpstreamRequest>
+                    for SetUpstreamSvc<T> {
+                        type Response = super::SetUpstreamResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::SetUpstreamRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as AdminService>::set_upstream(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = SetUpstreamSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
