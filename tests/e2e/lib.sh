@@ -157,12 +157,15 @@ init_primary() {
     q "$n" "SELECT synod.bootstrap()" | grep -q bootstrapped || fail "bootstrap pg$n"
 }
 
-# add_member N [SYNODCTL-CLONE-ARGS...]: clones member N from pg1 and joins it.
+# add_member N [SYNODCTL-CLONE-ARGS...]: clones member N from pg1 and joins it; with
+# CLONE_TARGET set, from the primary that the member at that address names.
 add_member() {
     local n=$1
+    local from=(--source "host=$SOCK port=$(pg_port 1) user=postgres")
     shift
-    "$SYNODCTL" clone -D "$(datadir "$n")" \
-        --source "host=$SOCK port=$(pg_port 1) user=postgres" \
+    # shellcheck disable=SC2206
+    [ -n "${CLONE_TARGET:-}" ] && from=(--target "$CLONE_TARGET" $CTL_ARGS)
+    "$SYNODCTL" clone -D "$(datadir "$n")" "${from[@]}" \
         --node-id "$n" --node-name "pg$n" --local-address "$(raft_addr "$n")" \
         --replication-conninfo "host=$SOCK port=$(pg_port "$n") user=postgres" \
         --set "port=$(pg_port "$n")" --set "synod.http_address=127.0.0.1:$(http_port "$n")" \
@@ -233,8 +236,11 @@ healthy() {
     return 1
 }
 
+# http_code N PATH [CURL-ARGS...]: the status code member N's HTTP endpoint answers, 000 for none.
 http_code() {
-    curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:$(http_port "$1")$2"
+    local n=$1 path=$2 scheme=${HTTP_SCHEME:-http}
+    shift 2
+    curl -s -o /dev/null -w '%{http_code}' --max-time 3 "$@" "$scheme://127.0.0.1:$(http_port "$n")$path"
 }
 
 cleanup() {

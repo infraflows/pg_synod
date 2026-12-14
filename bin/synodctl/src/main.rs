@@ -27,13 +27,18 @@ commands:
               afresh from the primary, if the pg_synod worker asked for it; a failed
               rewind falls back to a fresh copy unless synod.auto_reclone is off
               (pgdata defaults to $PGDATA)
-  clone -D <pgdata> --source <conninfo> --node-id <id> --node-name <name>
+  clone -D <pgdata> (--source <conninfo> | --target <host:port> [SECURITY])
+        --node-id <id> --node-name <name>
         --local-address <host:port> --replication-conninfo <conninfo>
         [--set <name>=<value>]... [--pg-basebackup <path>]
               create a new member's data directory from an existing member; then start
-              the server and run SELECT synod.join()
+              the server and run SELECT synod.join(). --target asks the member at that
+              group communication address for the primary and copies from it, so the
+              primary keeps the WAL the copy needs (best); --source copies from the
+              server that conninfo names
   witness --node-id <id> --node-name <name> --listen <host:port> --data-dir <dir>
           [--advertise <host:port>] [--seed <host:port>]... [--http <host:port>]
+          [--http-cert <file> --http-key <file>] [--http-allow <addresses>]
           [--lease-time <ms>] [--failover-timeout <ms>] [--allow-insecure] [SECURITY]
               run a vote-only Raft member without PostgreSQL until SIGINT/SIGTERM; joins
               through a seed on its first start. Lease and failover timing must match the
@@ -133,6 +138,8 @@ fn clone_command(args: &[String]) -> ExitCode {
     let (mut local_address, mut replication_conninfo) = (None, None);
     let mut settings = Vec::new();
     let mut pg_basebackup = PathBuf::from("pg_basebackup");
+    let mut target = None;
+    let mut security = SecurityFlags::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let Some(value) = args.next() else {
@@ -141,6 +148,8 @@ fn clone_command(args: &[String]) -> ExitCode {
         match arg.as_str() {
             "-D" | "--pgdata" => pgdata = Some(value.into()),
             "--source" => source = Some(value.clone()),
+            "--target" => target = Some(value.clone()),
+            flag if security.take(flag, value) => {}
             "--node-id" => match value.parse() {
                 Ok(id) => node_id = Some(id),
                 Err(_) => return usage_error(&format!("--node-id {value:?} is not a number")),
@@ -156,6 +165,24 @@ fn clone_command(args: &[String]) -> ExitCode {
             other => return usage_error(&format!("unknown option {other}")),
         }
     }
+    let source = match (source, target) {
+        (Some(source), None) => Some(source),
+        (None, Some(target)) => {
+            let found = security.transport(None).and_then(|transport| {
+                let status = status::fetch(&target, &transport, Duration::from_secs(5))?;
+                clone::primary_source(&status)
+            });
+            match found {
+                Ok(source) => Some(source),
+                Err(e) => {
+                    eprintln!("synodctl clone: cannot find the primary through {target}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        (Some(_), Some(_)) => return usage_error("give --source or --target, not both"),
+        (None, None) => None,
+    };
     let (
         Some(pgdata),
         Some(source),
@@ -173,7 +200,7 @@ fn clone_command(args: &[String]) -> ExitCode {
     )
     else {
         return usage_error(
-            "-D, --source, --node-id, --node-name, --local-address and --replication-conninfo are required",
+            "-D, --source or --target, --node-id, --node-name, --local-address and --replication-conninfo are required",
         );
     };
     let options = clone::Options {
@@ -418,6 +445,7 @@ fn witness_command(args: &[String]) -> ExitCode {
     let (mut node_id, mut node_name, mut listen, mut data_dir) = (None, None, None, None);
     let mut advertise = None;
     let mut http = None;
+    let (mut http_cert, mut http_key, mut http_allow) = (None, None, String::new());
     let mut seeds = Vec::new();
     let mut lease = cluster::lease::LeaseConfig::default();
     let mut security = SecurityFlags::default();
@@ -452,6 +480,9 @@ fn witness_command(args: &[String]) -> ExitCode {
                 Ok(addr) => http = Some(addr),
                 Err(_) => return usage_error(&format!("--http {value:?} is not ip:port")),
             },
+            "--http-cert" => http_cert = Some(PathBuf::from(value)),
+            "--http-key" => http_key = Some(PathBuf::from(value)),
+            "--http-allow" => http_allow = value.clone(),
             "--seed" => seeds.push(value.clone()),
             "--lease-time" => match number() {
                 Ok(ms) => lease.lease_ms = ms,
@@ -474,12 +505,28 @@ fn witness_command(args: &[String]) -> ExitCode {
         Ok(transport) => transport,
         Err(e) => return usage_error(&e),
     };
+    let http_tls = match (http_cert, http_key) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => match consensus::HttpTls::from_files(&cert, &key) {
+            Ok(tls) => Some(tls),
+            Err(e) => return usage_error(&format!("--http-cert: {e}")),
+        },
+        _ => return usage_error("give both --http-cert and --http-key, or neither"),
+    };
+    let http_allow = match consensus::AllowList::parse(&http_allow) {
+        Ok(allow) => allow,
+        Err(e) => return usage_error(&format!("--http-allow: {e}")),
+    };
     let options = witness::Options {
         node_id,
         node_name,
         listen,
         advertise,
         http,
+        http_security: consensus::HttpSecurity {
+            tls: http_tls,
+            allow: http_allow,
+        },
         data_dir,
         seeds,
         lease,

@@ -14,7 +14,14 @@
 //! | `/metrics` | always: Prometheus metrics, see the `metrics` module |
 //!
 //! The server is deliberately minimal: one request per connection, GET and HEAD only.
+//!
+//! The endpoints show the topology (members, roles, replication lag) to whoever can reach
+//! them. [`HttpSecurity`] can serve them over HTTPS and limit them to some client addresses;
+//! a connection from any other address is closed before anything is read or sent.
 
+use std::fmt;
+use std::net::IpAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,8 +29,12 @@ use cluster::{ClusterState, Lsn, Member, NodeId, Role};
 use openraft::async_runtime::WatchReceiver;
 use protocol::synod::v1 as pb;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::pki_types::pem::PemObject;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::{self, ServerConfig};
 
 use crate::node::Inner;
 
@@ -34,13 +45,125 @@ const MAX_REQUEST: usize = 8 * 1024;
 /// How long a `?lag=` check waits for the primary's commit position.
 const LAG_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub(crate) async fn serve(inner: Arc<Inner>, listener: TcpListener) {
+/// HTTPS and client address restrictions for the health endpoints.
+#[derive(Debug, Clone, Default)]
+pub struct HttpSecurity {
+    /// Serve HTTPS with this certificate; plain HTTP when `None`.
+    pub tls: Option<HttpTls>,
+    /// Client addresses that may connect.
+    pub allow: AllowList,
+}
+
+/// A server certificate and key for HTTPS. Clients are not asked for certificates: load
+/// balancers and monitoring check health, they do not need to prove who they are.
+#[derive(Clone)]
+pub struct HttpTls(TlsAcceptor);
+
+impl fmt::Debug for HttpTls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print key material.
+        f.write_str("HttpTls")
+    }
+}
+
+impl HttpTls {
+    /// From a PEM certificate chain and its PEM private key.
+    pub fn from_pem(cert: &[u8], key: &[u8]) -> Result<Self, String> {
+        let chain = CertificateDer::pem_slice_iter(cert)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("reading the certificate: {e}"))?;
+        if chain.is_empty() {
+            return Err("the certificate file holds no certificate".into());
+        }
+        let key =
+            PrivateKeyDer::from_pem_slice(key).map_err(|e| format!("reading the key: {e}"))?;
+        // The same ring provider tonic's tls-ring uses between members. rustls deprecates it
+        // for lacking post-quantum key exchange, which needs aws-lc-rs for the whole build.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(|e| format!("the certificate and key do not fit: {e}"))?;
+        Ok(HttpTls(TlsAcceptor::from(Arc::new(config))))
+    }
+
+    pub fn from_files(cert: &Path, key: &Path) -> Result<Self, String> {
+        let read = |path: &Path| {
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+        };
+        Self::from_pem(&read(cert)?, &read(key)?)
+    }
+}
+
+/// Client addresses allowed to connect: IP addresses and CIDR blocks. Empty allows everyone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AllowList(Vec<(IpAddr, u8)>);
+
+impl AllowList {
+    /// Entries separated by commas or whitespace, e.g. `10.0.0.0/8, 192.168.1.5, ::1`.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut entries = Vec::new();
+        for entry in text.split(|c: char| c == ',' || c.is_whitespace()) {
+            if entry.is_empty() {
+                continue;
+            }
+            let bad = || format!("{entry:?} is not an IP address or CIDR block");
+            let (addr, bits) = match entry.split_once('/') {
+                Some((addr, bits)) => (addr, Some(bits.parse::<u8>().map_err(|_| bad())?)),
+                None => (entry, None),
+            };
+            let addr: IpAddr = addr.parse().map_err(|_| bad())?;
+            let max = if addr.is_ipv4() { 32 } else { 128 };
+            let bits = bits.unwrap_or(max);
+            if bits > max {
+                return Err(bad());
+            }
+            entries.push((addr, bits));
+        }
+        Ok(AllowList(entries))
+    }
+
+    pub fn allows(&self, client: IpAddr) -> bool {
+        // An IPv4 client on a dual-stack socket shows up as ::ffff:a.b.c.d.
+        let client = client.to_canonical();
+        self.0.is_empty()
+            || self.0.iter().any(|(net, bits)| match (net, client) {
+                (IpAddr::V4(net), IpAddr::V4(client)) => {
+                    let mask = u32::MAX.checked_shl(32 - u32::from(*bits)).unwrap_or(0);
+                    u32::from(*net) & mask == u32::from(client) & mask
+                }
+                (IpAddr::V6(net), IpAddr::V6(client)) => {
+                    let mask = u128::MAX.checked_shl(128 - u32::from(*bits)).unwrap_or(0);
+                    u128::from(*net) & mask == u128::from(client) & mask
+                }
+                _ => false,
+            })
+    }
+}
+
+pub(crate) async fn serve(inner: Arc<Inner>, listener: TcpListener, security: HttpSecurity) {
     loop {
         match listener.accept().await {
-            Ok((stream, _)) => {
+            Ok((stream, peer)) => {
+                if !security.allow.allows(peer.ip()) {
+                    continue;
+                }
                 let inner = inner.clone();
+                let tls = security.tls.clone();
                 tokio::spawn(async move {
-                    let _ = handle(&inner, stream).await;
+                    let _ = match tls {
+                        None => handle(&inner, stream).await,
+                        Some(HttpTls(acceptor)) => {
+                            match tokio::time::timeout(READ_TIMEOUT, acceptor.accept(stream)).await
+                            {
+                                Ok(Ok(stream)) => handle(&inner, stream).await,
+                                _ => Ok(()),
+                            }
+                        }
+                    };
                 });
             }
             // Out of file descriptors and the like: back off instead of spinning.
@@ -49,7 +172,10 @@ pub(crate) async fn serve(inner: Arc<Inner>, listener: TcpListener) {
     }
 }
 
-async fn handle(inner: &Inner, mut stream: TcpStream) -> std::io::Result<()> {
+async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
+    inner: &Inner,
+    mut stream: S,
+) -> std::io::Result<()> {
     let Ok(Ok(request)) = tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await
     else {
         return Ok(());
@@ -64,7 +190,7 @@ async fn handle(inner: &Inner, mut stream: TcpStream) -> std::io::Result<()> {
     stream.shutdown().await
 }
 
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<String> {
+async fn read_request<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<String> {
     let mut buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -308,6 +434,32 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allow_list_matches_addresses_and_blocks() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(
+            AllowList::default().allows(ip("203.0.113.9")),
+            "empty allows all"
+        );
+        let list = AllowList::parse("10.1.0.0/16, 192.168.1.5 2001:db8::/32,::1").unwrap();
+        for ok in [
+            "10.1.255.3",
+            "192.168.1.5",
+            "2001:db8::7",
+            "::1",
+            "::ffff:10.1.2.3",
+        ] {
+            assert!(list.allows(ip(ok)), "{ok}");
+        }
+        for no in ["10.2.0.1", "192.168.1.6", "2001:db9::1", "127.0.0.1"] {
+            assert!(!list.allows(ip(no)), "{no}");
+        }
+        assert!(AllowList::parse("0.0.0.0/0").unwrap().allows(ip("8.8.8.8")));
+        for bad in ["10.0.0.0/33", "10.0.0.x", "::/129", "1.2.3.4/"] {
+            assert!(AllowList::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn parses_request_lines() {

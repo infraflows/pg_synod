@@ -72,6 +72,13 @@ pub static CALLBACK_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(30_000)
 /// Address of the HTTP health endpoints, e.g. `0.0.0.0:8008`; empty serves none.
 pub static HTTP_ADDRESS: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 
+/// PEM certificate and key for serving the HTTP endpoints over HTTPS; both or neither.
+pub static HTTP_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+pub static HTTP_KEY_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
+/// Client addresses and CIDR blocks allowed to use the HTTP endpoints; empty allows all.
+pub static HTTP_ALLOW: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
 /// PEM files for mutual TLS between members; all three or none (plaintext).
 pub static TLS_CA_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
 pub static TLS_CERT_FILE: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -218,8 +225,37 @@ pub fn register() {
     GucRegistry::define_string_guc(
         c"synod.http_address",
         c"Address of the HTTP health endpoints for load balancers, e.g. 0.0.0.0:8008.",
-        c"Serves /primary, /replica, /read-only, /sync, /async, /health and /status, named as Patroni's. Empty serves none. Plain HTTP, without authentication.",
+        c"Serves /primary, /replica, /read-only, /sync, /async, /health, /status and /metrics, named as Patroni's. Empty serves none. Without authentication: limit it with synod.http_allow, and use synod.http_cert_file for HTTPS.",
         &HTTP_ADDRESS,
+        GucContext::Postmaster,
+        GucFlags::default(),
+    );
+    for (name, short, setting) in [
+        (
+            c"synod.http_cert_file",
+            c"Certificate chain (PEM) for serving the HTTP endpoints over HTTPS.",
+            &HTTP_CERT_FILE,
+        ),
+        (
+            c"synod.http_key_file",
+            c"Private key (PEM) of synod.http_cert_file.",
+            &HTTP_KEY_FILE,
+        ),
+    ] {
+        GucRegistry::define_string_guc(
+            name,
+            short,
+            c"Set both to serve HTTPS; leave both unset for plain HTTP. Clients are not asked for certificates. Relative paths are taken from the data directory.",
+            setting,
+            GucContext::Postmaster,
+            GucFlags::default(),
+        );
+    }
+    GucRegistry::define_string_guc(
+        c"synod.http_allow",
+        c"Client addresses allowed to use the HTTP endpoints, e.g. 10.0.0.0/8, 192.168.1.5.",
+        c"IP addresses and CIDR blocks separated by commas or spaces. Connections from other addresses are closed without an answer. Empty allows everyone.",
+        &HTTP_ALLOW,
         GucContext::Postmaster,
         GucFlags::default(),
     );
@@ -396,6 +432,28 @@ pub fn local_address() -> String {
 
 pub fn replication_conninfo() -> String {
     string(&REPLICATION_CONNINFO)
+}
+
+/// HTTPS and the client allow list for the HTTP endpoints, from synod.http_cert_file,
+/// synod.http_key_file and synod.http_allow.
+pub fn http_security() -> Result<consensus::HttpSecurity, String> {
+    let path = |setting: &GucSetting<Option<CString>>| {
+        let value = string(setting);
+        (!value.is_empty()).then(|| crate::files::data_dir().join(value))
+    };
+    let tls = match (path(&HTTP_CERT_FILE), path(&HTTP_KEY_FILE)) {
+        (None, None) => None,
+        (Some(cert), Some(key)) => Some(
+            consensus::HttpTls::from_files(&cert, &key)
+                .map_err(|e| format!("synod.http_cert_file: {e}"))?,
+        ),
+        _ => {
+            return Err("set both synod.http_cert_file and synod.http_key_file, or neither".into());
+        }
+    };
+    let allow = consensus::AllowList::parse(&string(&HTTP_ALLOW))
+        .map_err(|e| format!("synod.http_allow: {e}"))?;
+    Ok(consensus::HttpSecurity { tls, allow })
 }
 
 /// The cluster secret from synod.auth_secret_file; `None` when it is not set.

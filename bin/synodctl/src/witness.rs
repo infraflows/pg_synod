@@ -34,6 +34,8 @@ pub struct Options {
     pub advertise: Option<String>,
     /// Where to serve the HTTP health endpoints; `/health` passes while Raft knows a leader.
     pub http: Option<std::net::SocketAddr>,
+    /// HTTPS and allowed client addresses for the HTTP endpoints.
+    pub http_security: consensus::HttpSecurity,
     /// Directory for `raft.redb`.
     pub data_dir: PathBuf,
     /// Members to join through on the first start.
@@ -68,6 +70,7 @@ pub async fn run(
     );
     config.advertise_addr = options.advertise.clone();
     config.http_listen = options.http;
+    config.http_security = options.http_security.clone();
     config.lease = options.lease;
     config.transport = options.transport.clone();
     config.allow_insecure = options.allow_insecure;
@@ -369,6 +372,7 @@ mod tests {
             seeds,
             lease: fast_lease(),
             http: None,
+            http_security: Default::default(),
             transport: Transport::plaintext(),
             allow_insecure: false,
             secret_file: None,

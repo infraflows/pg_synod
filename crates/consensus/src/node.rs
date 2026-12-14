@@ -106,6 +106,8 @@ pub struct NodeConfig {
     pub commit_probe: Option<CommitProbe>,
     /// Where to serve the HTTP health endpoints (see the `http` module); `None` serves none.
     pub http_listen: Option<SocketAddr>,
+    /// HTTPS and allowed client addresses for the HTTP endpoints.
+    pub http_security: crate::HttpSecurity,
     /// Metrics of the embedder's own, appended to `/metrics`.
     pub extra_metrics: Option<MetricsProbe>,
     /// Highest cluster feature level this node supports: `cluster::LEVEL`, or another value
@@ -153,6 +155,7 @@ impl NodeConfig {
             allow_insecure: false,
             commit_probe: None,
             http_listen: None,
+            http_security: crate::HttpSecurity::default(),
             extra_metrics: None,
             software_level: cluster::LEVEL,
         }
@@ -312,7 +315,11 @@ impl SynodNode {
             tokio::spawn(liveness::duty_loop(inner.clone())),
         ];
         if let Some(listener) = http {
-            loops.push(tokio::spawn(crate::http::serve(inner.clone(), listener)));
+            loops.push(tokio::spawn(crate::http::serve(
+                inner.clone(),
+                listener,
+                config.http_security.clone(),
+            )));
         }
         Ok(SynodNode {
             inner,

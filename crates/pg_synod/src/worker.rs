@@ -108,6 +108,7 @@ impl RaftNode {
         config.allow_insecure = guc::ALLOW_INSECURE.get();
         config.commit_probe = Some(read::commit_probe());
         config.http_listen = guc::http_address();
+        config.http_security = guc::http_security().unwrap_or_else(|e| error!("pg_synod: {e}"));
         config.extra_metrics = Some(consensus::MetricsProbe::new(extension_metrics));
         let node = runtime
             .block_on(SynodNode::start(config))

@@ -15,7 +15,8 @@
 //! streams; the primary adopts the slot when the member joins and meanwhile keeps it for an
 //! hour. A slot of that name that exists already, when a member is copied again, is used as
 //! it is. Copying from the primary is best: a slot on a standby protects that standby's WAL,
-//! not the primary's, which the member streams from.
+//! not the primary's, which the member streams from. With `--target`, clone asks the cluster
+//! which member is the primary and copies from it through its replication conninfo.
 //!
 //! The server is not started: start it, then run `SELECT synod.join()` to join the cluster.
 
@@ -27,6 +28,7 @@ use std::process::{Command, Stdio};
 use cluster::NodeId;
 use cluster::member::validate_name;
 use cluster::render::{quote_guc_string, slot_name};
+use protocol::synod::v1 as pb;
 
 /// Files under `pg_synod/` that belong to the member they were copied from.
 const SOURCE_FILES: [&str; 4] = ["raft.redb", "member", "needs_rewind", "managed.conf"];
@@ -91,6 +93,31 @@ pub fn run(options: &Options) -> Result<Report, String> {
     Ok(Report {
         warnings: check_copied_config(pgdata),
     })
+}
+
+/// The replication conninfo of the cluster's current primary, from a member's status.
+pub fn primary_source(status: &pb::GetStatusResponse) -> Result<String, String> {
+    if status.transition.is_some() {
+        return Err("a primary change is in progress; try again once it settles".into());
+    }
+    let primary = status
+        .epoch
+        .as_ref()
+        .map(|e| e.primary_id)
+        .ok_or("the cluster has no primary")?;
+    let member = status
+        .members
+        .iter()
+        .filter_map(|m| m.member.as_ref())
+        .find(|m| m.id == primary)
+        .ok_or_else(|| format!("primary {primary} is not among the members"))?;
+    if member.pg_conninfo.trim().is_empty() {
+        return Err(format!(
+            "primary {} has no replication conninfo",
+            member.name
+        ));
+    }
+    Ok(member.pg_conninfo.clone())
 }
 
 /// Runs pg_basebackup streaming WAL through `slot`, which it creates first when `create`.
@@ -396,6 +423,38 @@ for a in \"$@\"; do [ \"$a\" = --create-slot ] && \
         let args = fs::read_to_string(root.path().join("args")).unwrap();
         assert!(args.contains("--slot=synod_pg_2"), "{args}");
         assert!(!args.contains("--create-slot"), "{args}");
+    }
+
+    #[test]
+    fn primary_source_is_the_primarys_replication_conninfo() {
+        let member = |id: u64, conninfo: &str| pb::MemberStatus {
+            member: Some(pb::Member {
+                id,
+                name: format!("pg{id}"),
+                pg_conninfo: conninfo.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut status = pb::GetStatusResponse {
+            members: vec![member(1, "host=pg1"), member(2, "host=pg2")],
+            epoch: Some(pb::Epoch {
+                primary_id: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(primary_source(&status).unwrap(), "host=pg2");
+        status.transition = Some(Default::default());
+        assert!(primary_source(&status).unwrap_err().contains("in progress"));
+        status.transition = None;
+        status.epoch = None;
+        assert!(primary_source(&status).is_err());
+        status.epoch = Some(pb::Epoch {
+            primary_id: 3,
+            ..Default::default()
+        });
+        assert!(primary_source(&status).is_err());
     }
 
     #[test]

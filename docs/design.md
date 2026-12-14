@@ -194,7 +194,7 @@ bin/
 | 模块 | 内容 |
 |---|---|
 | `lib.rs` | `_PG_init`：要求通过 `shared_preload_libraries` 加载，注册设置、保留 `synod` 前缀、申请共享内存、安装隔离 hook、注册后台进程、执行安全启动 |
-| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.auth_secret_file`、`synod.allow_insecure`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`；`synod.callback`、`synod.callback_timeout` |
+| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`、`synod.http_cert_file`、`synod.http_key_file`、`synod.http_allow`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.auth_secret_file`、`synod.allow_insecure`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`；`synod.callback`、`synod.callback_timeout` |
 | `worker.rs` | pg_synod 后台进程：在 ConsistentState 启动（备库上也运行），连接 `synod.database` 以执行 SQL；设置了 `synod.node_id` 时在 tokio 运行时上运行 Raft 节点（运行时线程屏蔽全部信号，不调用 PG），每个周期跑一次控制器循环 |
 | `control.rs` | 控制器循环：组装 `LocalObservation`，调用 `cluster::Controller`，执行动作（写 managed.conf 并 reload、promote、写任期标记、维护复制槽、隔离、关机、请求 rewind、提议命令）；managed.conf 写入后迟迟不生效时说明原因 |
 | `spi.rs` | 后台进程执行的 SQL。全部走只读 SPI：可写路径会分配事务 ID，在备库上直接报错，在主库上会让每个周期都产生一条提交并等待同步备库 |
@@ -226,9 +226,13 @@ preflight 用 pg_basebackup 把主库数据复制到数据目录内部的 `pg_sy
 
 实测（三个 PG18 数据节点 + witness，主库 `max_slot_wal_keep_size = 32MB`）：停掉 pg2，主库写入约 100 MB WAL 后 pg2 的槽失效，主库自动重建槽。pg2 重启后报 “requested WAL segment … has already been removed”，约 10 s（`reclone_after = 10s`）后请求重建并关机。preflight 重新 clone 后，pg2 立即恢复流复制，数据行数与主库一致，节点身份不变，集群健康。
 
-**`synodctl clone`。** 从现有成员创建新成员的数据目录，最好从主库复制（原因见下文的复制槽）：
+**`synodctl clone`。** 从现有成员创建新成员的数据目录，最好从主库复制（原因见下文的复制槽）。`--target` 给出任一成员的组通信地址，clone 会向它查询当前主库，用主库的复制连接串（成员的 `synod.replication_conninfo`）复制，主库更替进行中时拒绝；访问组通信端口需要的 TLS 和集群密钥参数与 `synodctl status` 相同。`--source` 直接给出复制源的连接串。两者只能给一个：
 
 ```bash
+synodctl clone -D /data/pg2 --target 10.0.0.3:7432 --auth-secret-file /etc/synod/cluster.secret \
+  --node-id 2 --node-name pg2 --local-address 10.0.0.2:7432 \
+  --replication-conninfo "host=10.0.0.2 port=5432 user=replicator"
+# 或者指定复制源：
 synodctl clone -D /data/pg2 --source "host=10.0.0.1 port=5432 user=replicator" \
   --node-id 2 --node-name pg2 --local-address 10.0.0.2:7432 \
   --replication-conninfo "host=10.0.0.2 port=5432 user=replicator" [--set port=5433]
@@ -238,7 +242,7 @@ psql -c "SELECT synod.join()"
 
 它用 `pg_basebackup --wal-method=stream`（不加 `-R`）复制数据，然后：删除源节点的 `raft.redb`、入组标记、rewind 标记和 managed.conf；从 `postgresql.auto.conf` 中去掉受管设置和源节点的 `synod.*` 设置，写入本节点的设置和 `--set` 指定的覆盖项（auto.conf 最后被读取，优先级最高）；创建 `standby.signal`；检查 `postgresql.conf` 是否 include 了 managed.conf、是否预加载了 pg_synod。不启动服务器：节点运行起来后才能加入集群。
 
-复制槽：pg_basebackup 带 `--create-slot --slot=synod_pg_<id>`，在复制任何数据之前先在源上建好新成员自己的槽，从备份开始的位置起保留 WAL，直到新成员流复制追上。新成员入组后主库直接沿用这个槽。以前槽要等入组时才由主库按当时的位置创建，从备份结束到入组之间的 WAL 没有保护；这期间若有 checkpoint（例如另一个成员克隆时的 fast checkpoint）回收了这些段，新成员会一直报 “requested WAL segment … has already been removed”。同名的槽已经存在时（重新克隆一个已有成员）直接使用它。从备库复制时槽建在那个备库上，只能保护备库的 WAL，而新成员是从主库流复制的，所以中间那段仍可能缺失，只能靠 `wal_keep_size` 或自动重新 clone 补救。
+复制槽：pg_basebackup 带 `--create-slot --slot=synod_pg_<id>`，在复制任何数据之前先在源上建好新成员自己的槽，从备份开始的位置起保留 WAL，直到新成员流复制追上。新成员入组后主库直接沿用这个槽。以前槽要等入组时才由主库按当时的位置创建，从备份结束到入组之间的 WAL 没有保护；这期间若有 checkpoint（例如另一个成员克隆时的 fast checkpoint）回收了这些段，新成员会一直报 “requested WAL segment … has already been removed”。同名的槽已经存在时（重新克隆一个已有成员）直接使用它。用 `--source` 指向备库时，槽建在那个备库上，只能保护备库的 WAL，而新成员是从主库流复制的，所以中间那段仍可能缺失，只能靠 `wal_keep_size` 或自动重新 clone 补救；用 `--target` 总是从主库复制，没有这个问题。
 
 为了不误删这种还没有成员认领的槽，主库删除不属于任何成员的 `synod_` 槽之前会等它闲置满 1 小时（第一次发现时记一条日志），失效的槽（WAL 已丢失）立即删除。被移除成员的槽、旧主库降级后留下的槽同样按这个规则处理；备库每分钟检查一次，清理留在本机的这类槽。
 
@@ -307,7 +311,14 @@ synodctl witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
 
 建议的告警：`synod_pg_up == 0`；`max(synod_role{role="primary"}) == 0` 持续超过 30 s（没有主库）；`synod_sync_degraded == 1`；`synod_member_replay_lag_bytes` 过大；`synod_member_heartbeat_age_seconds > 3`；`increase(synod_cluster_term[1h]) > 0`（发生过主库更替）。
 
-端点运行在 pg_synod 进程的 tokio 运行时里，判定只用组通信层已有的信息：控制器每个周期上报的本地状态、租约和集群状态。故障转移期间没有成员通过 `/primary`。HTTP 是明文的，也不认证，应只在内网开放。`synodctl witness --http <addr>` 让 witness 提供同样的端点。
+端点运行在 pg_synod 进程的 tokio 运行时里，判定只用组通信层已有的信息：控制器每个周期上报的本地状态、租约和集群状态。故障转移期间没有成员通过 `/primary`。`synodctl witness --http <addr>` 让 witness 提供同样的端点。
+
+端点本身不做认证，但能看到成员、角色和复制延迟等拓扑信息，所以可以从两方面收紧：
+
+- **HTTPS**：同时设置 `synod.http_cert_file` 和 `synod.http_key_file`（PEM，相对路径相对于数据目录）后只提供 HTTPS，明文请求得不到回答。不要求客户端证书：负载均衡和监控只是读健康状态，不需要证明身份。HAProxy 用 `check-ssl`（必要时加 `verify required ca-file …`），Prometheus 用 `scheme: https`。证书放在数据目录里时，`synodctl clone` 会把它连同配置一起带到新成员；证书需要包含各成员的地址，或者每个成员换成自己的证书。
+- **来源白名单**：`synod.http_allow` 列出允许访问的 IP 地址和 CIDR 网段（逗号或空格分隔，例如 `10.0.0.0/8, 192.168.1.5, ::1`），IPv4 客户端经双栈套接字到来时按 IPv4 地址匹配。其他地址的连接在读取请求之前就被关闭，不会得到任何回答，TLS 握手也不进行。留空则不限制。
+
+这三个设置都只在启动时读取。witness 对应 `--http-cert`、`--http-key`、`--http-allow`。
 
 HAProxy 示例：
 
@@ -399,7 +410,7 @@ VIP 有两种做法：
 
 **拒绝不安全的监听。** 组通信端口不在回环地址上，又既没有 mTLS 也没有集群密钥时，能连到端口的人就能提交任意命令、接管集群，所以节点拒绝启动组通信（PG 日志中报错，worker 退出后由 postmaster 重试）。确实需要时可以显式设置 `synod.allow_insecure = on`；witness 对应 `--allow-insecure`。监听在 127.0.0.1 等回环地址上的单机测试不受影响。
 
-HTTP 健康端点和 `/metrics` 仍是明文、无认证的只读接口，会暴露成员、角色和复制延迟等拓扑信息。监控系统应该通过它们获取状态，不需要拿到集群密钥；如果拓扑信息也需要保密，用 `synod.http_address` 让它只监听内网或回环地址，或者在前面加一层反向代理。
+HTTP 健康端点和 `/metrics` 是无认证的只读接口，会暴露成员、角色和复制延迟等拓扑信息。监控系统应该通过它们获取状态，不需要拿到集群密钥。需要保密时，可以用 HTTPS 和来源白名单收紧，见前文“HTTP 健康端点”。
 
 实测（e2e `auth.sh`）：三个成员和 witness 用密钥组建集群，克隆出的成员自带密钥文件；不带密钥和带错误密钥的 `synodctl status` 都被拒绝（退出码 3）；在 0.0.0.0 上不带保护的 witness 拒绝启动；按上面的步骤轮换密钥后旧密钥被拒绝，之后主库崩溃仍能正常故障转移。
 
@@ -446,6 +457,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `callbacks.sh` | 回调脚本和 `contrib/callbacks/vip.sh` 搬移 VIP（`ip` 命令用假脚本代替） |
 | `flow-control.sh` | 备库回放落后时限流，滞后保持有界 |
 | `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synodctl` 用管理员证书访问，明文访问被拒 |
+| `http-security.sh` | HTTP 端点只走 HTTPS（成员和 witness），白名单外的客户端得不到回答；`clone --target` 指向备库时仍从主库复制，WAL 预留在主库上 |
 | `auth.sh` | 集群密钥下的组建、克隆带上密钥文件、无密钥或错误密钥被拒、不安全监听被拒、在线轮换后故障转移 |
 
 `lib.sh` 提供公共函数。端口从 `E2E_PORT_BASE`（默认 25400）起分配，测试依次运行。失败的测试保留工作目录（`E2E_KEEP=1` 时通过的也保留），并在失败步骤前后打印各节点日志的末尾。CI 的 `postgres` job 在 `make pg-check` 之后对同一版本执行 `make e2e`，失败时把工作目录作为 artifact 上传。
@@ -466,7 +478,7 @@ macOS 注意：如果 PATH 中 Homebrew 的 GNU binutils（`ar`、`ranlib`）排
 |---|---|
 | `store.rs` | 一个 redb 数据库同时存放 Raft 日志、vote、committed 和状态机（`ClusterState` + 最近快照）；每次写入都是一个 fsync 后才返回的事务；快照安装时状态与快照在同一事务中替换。首次打开时记录 node_id，之后用其他 id 打开会被拒绝，防止 pg_basebackup 复制出的数据目录与原节点共用 Raft 身份；同时记录存储格式版本（第 10 节） |
 | `codec.rs` | 编码分层：openraft 自身的结构用 postcard，pg_synod 的类型（`Command`、`ClusterState`）以 JSON 嵌入其中，见第 10 节 |
-| `http.rs` | HTTP 健康端点：一个连接处理一个请求，只支持 GET 和 HEAD，见第 8 节 |
+| `http.rs` | HTTP 健康端点：一个连接处理一个请求，只支持 GET 和 HEAD，见第 8 节。`HttpSecurity` 可选 HTTPS（tokio-rustls，与 tonic 共用 rustls 和 ring）和来源白名单 `AllowList` |
 | `metrics.rs` | `/metrics` 的 Prometheus 指标；嵌入方通过 `NodeConfig.extra_metrics`（`MetricsProbe`）追加自己的指标 |
 | `transport.rs` | `Transport`：明文或双向 TLS，可附加集群密钥；统一构造服务端 TLS 配置、到成员的 `Endpoint`，以及在每个调用上附加和校验密钥证明的拦截器。`ClusterSecret` 读取并检查密钥文件，重载时所有通道和服务端共享同一份密钥 |
 | `network.rs` | 出站 `raft.v1` RPC：AppendEntries、Vote、PreVote、FullSnapshot、TransferLeader；openraft 消息以 postcard 编码放进 payload；连接惰性建立，按 `RPCOption` 设置超时，连接失败报告为 Unreachable 以便 openraft 退避 |
@@ -495,6 +507,7 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 - 滚动升级测试（用 `NodeConfig.software_level` 模拟新旧版本）：逐个重启成员到新版本，集群级别不变；最后一个升级后 leader 提升级别；之后旧版本既不能重启也不能加入；
 - 存储格式测试：新文件写入格式版本，较新的格式和没有版本的旧文件被拒绝；
 - mTLS 测试（rcgen 现场生成 CA 与证书）：成员之间经 TLS 复制、转发与加成员；明文客户端、不带证书的客户端、其他 CA 签发证书的客户端均被拒绝；
+- HTTP 安全测试：rcgen 生成证书后经 HTTPS 访问健康端点，明文请求得不到回答；白名单外的地址连接被直接关闭；证书与私钥不匹配时拒绝配置。单元测试覆盖白名单的地址和网段匹配（含 IPv4 映射的 IPv6 地址）与解析错误；
 - 集群密钥测试：成员之间带证明复制、转发与加成员；无证明、错误密钥被拒；在线轮换（先两个都接受、再只接受新密钥）后成员之间仍能通信；非回环地址上无保护的节点拒绝启动，加密钥或显式允许后可以启动。单元测试覆盖证明的格式、时间窗口、篡改时间戳、轮换和文件权限检查；
 - pg_test 在 PG 内调用 `synod.bootstrap()` 组成单节点集群（控制器循环同时运行）。
 
@@ -555,6 +568,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单 |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

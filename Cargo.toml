@@ -35,6 +35,8 @@ libc = "0.2"
 tempfile = "3"
 # HMAC of the cluster secret; already in the tree through tonic's tls-ring.
 ring = "0.17"
+# HTTPS for the health endpoints, with the same rustls and ring as tonic's TLS.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # Test certificates for the mutual TLS tests.
 rcgen = "0.14"
 pgrx-tests = "=0.19.5"
