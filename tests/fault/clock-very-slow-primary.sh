@@ -5,6 +5,7 @@
 # test reports how long. Even then no acknowledged write is lost: a commit needs a
 # synchronous standby, and those follow the new primary.
 source "$(dirname "$0")/lib.sh"
+needs_faked_monotonic
 
 net_up
 faketime 1

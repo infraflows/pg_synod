@@ -552,6 +552,10 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 
 还发现一个可用性问题：被隔开的成员一直选举失败，Raft 任期越涨越高（实测从 1 涨到 13），恢复连通后它凭更高的任期把健康的 leader 拉下台；新一轮选举期间主库的租约没能续上，主库隔离自己，引发了一次不必要的故障转移。现在 Raft 开启了 pre-vote（openraft 的 `enable_pre_vote`，网络层早已实现 `PreVote` RPC）：成员先询问其他成员是否会投票给它，确认能赢才增加任期，所以被隔开的成员回来时不会扰动集群。
 
+在 PG15 到 18 上补跑故障测试时又发现：被隔开的主库隔离自己、关机时，pg_synod worker 要先关闭 Raft 节点，而 gRPC 服务端的优雅关闭会等所有连接结束；被分区隔开的对端收不到 GOAWAY，连接永远不会结束，于是 worker 不退出，PostgreSQL 一直停在“正在关闭”。现在服务端的优雅关闭最多等 2 s，之后直接关闭连接；worker 关闭 Raft 节点的总时间也限制在 15 s（redb 每次写入都已持久化，提前退出是安全的）。
+
+版本覆盖：在 Linux（AlmaLinux 10）上，PG15、16、17、18 的 `make pg-check`（clippy、16 个 pg_test、extension-check）和全部 e2e 场景都通过；故障测试在 PG16、17、18 上全部通过。PG15 上两个需要伪造单调时钟的场景（`clock-slow-primary`、`clock-very-slow-primary`）会被跳过：在 libfaketime 下，即使速率设为 1.0，PG15 的主库被隔开后也不会隔离自己，而同样的场景在 16 到 18 上通过，PG15 不用 libfaketime 时（`partition-primary`、`nemesis`）也正常隔离，所以这是 libfaketime 与 PG15 的组合问题，原因没有查明；只伪造墙上时钟的 `clock-jump` 在 PG15 上正常。
+
 e2e 的 auth 场景还暴露了一个时机相关的问题：主库被立即杀掉时，备库可能只收到一条 WAL 记录的前半段（实测两个备库都停在 0/4002000 的页边界上）。胜者在 promote 之前要等 replay 追上收到的位置，而那半条记录永远补不齐，于是一直不 promote；30 s 后新的任期接替，新胜者又卡在同样的地方。现在 pg_synod 观察 replay 是否在推进：wal_receiver 已停止、replay 位置 2 s 没有变化时（`replay_stalled`），剩下的部分视为不完整的尾部，直接 promote，PostgreSQL 在结束恢复时会丢弃它。
 
 **CI 与版本矩阵。** `.github/workflows/ci.yml` 有两个 job：`rust`（buf lint、rustfmt、workspace 的 clippy 和测试）和 `postgres`（PG15 到 18 各一个，执行 `make pg-check` 和 `make e2e`）。pgrx 编译的 PG 用 actions/cache 缓存。仓库目前还没有远程，工作流还没有在 GitHub 上实际运行过，本机也没有 Docker，所以 Linux 上的构建尚未验证；这四个版本的矩阵已在 macOS 上本地跑通（`make matrix`）。

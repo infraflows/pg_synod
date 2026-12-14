@@ -193,9 +193,11 @@ start_supervisor() {
             for n in $NODES; do
                 if [ ! -f "$WORK/hold$n" ] && ! is_running "$n"; then
                     echo "$(date +%T) starting pg$n" >>"$WORK/supervisor.log"
-                    preflight "$n" >>"$WORK/supervisor.log" 2>&1
-                    "$BIN/pg_ctl" -D "$(datadir "$n")" -l "$WORK/n$n.log" -w -t 60 start \
-                        >/dev/null 2>&1
+                    # As systemd does with ExecStartPre: a failed preflight means no start, and
+                    # another try on the next round.
+                    preflight "$n" >>"$WORK/supervisor.log" 2>&1 &&
+                        "$BIN/pg_ctl" -D "$(datadir "$n")" -l "$WORK/n$n.log" -w -t 60 start \
+                            >/dev/null 2>&1
                 fi
             done
             sleep 1

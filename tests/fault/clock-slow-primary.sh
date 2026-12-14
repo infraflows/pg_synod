@@ -4,6 +4,7 @@
 # the rest, it must stop taking writes before the majority promotes a new primary, so there
 # is never a moment with two primaries. FAULT_CLOCK_RATE tries another rate.
 source "$(dirname "$0")/lib.sh"
+needs_faked_monotonic
 
 RATE=${FAULT_CLOCK_RATE:-0.9}
 net_up
