@@ -201,7 +201,7 @@ pub fn emit_term_marker(term: Term) -> bool {
     .is_some()
 }
 
-/// How long a `synod_` physical slot that no member wants is kept while unused. `synodctl clone`
+/// How long a `synod_` physical slot that no member wants is kept while unused. `synod clone`
 /// creates the slot of a member it copies before that member joins, so that the primary keeps
 /// the WAL the copy needs; a member that was removed, or a demoted primary's slots, also wait
 /// this long.

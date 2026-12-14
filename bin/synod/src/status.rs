@@ -1,4 +1,4 @@
-//! `synodctl status`: the cluster as one member sees it, with a health verdict.
+//! `synod status`: the cluster as one member sees it, with a health verdict.
 //!
 //! The status comes from `synod.v1.AdminService/GetStatus`. Member heartbeats only reach the
 //! Raft leader; a member that is not the leader forwards the request to it.

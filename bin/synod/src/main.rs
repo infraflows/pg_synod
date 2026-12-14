@@ -1,6 +1,6 @@
-//! synodctl: the pg_synod command-line tool.
+//! synod: the pg_synod command-line tool.
 //!
-//! All decision logic lives in the pg_synod extension. synodctl only does what cannot run
+//! All decision logic lives in the pg_synod extension. synod only does what cannot run
 //! inside the postmaster:
 //! - `preflight`: runs as systemd `ExecStartPre`; when the worker asked for a rewind it runs
 //!   pg_rewind against the primary and leaves the node ready to start as a standby;
@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
-usage: synodctl <command> [options]
+usage: synod <command> [options]
 
 commands:
   preflight -D <pgdata> [--pg-rewind <path>] [--pg-basebackup <path>]
@@ -92,13 +92,13 @@ fn preflight_command(args: &[String]) -> ExitCode {
             ("--pg-rewind", Some(value)) => pg_rewind = value.into(),
             ("--pg-basebackup", Some(value)) => pg_basebackup = value.into(),
             _ => {
-                eprintln!("synodctl preflight: bad arguments\n\n{USAGE}");
+                eprintln!("synod preflight: bad arguments\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
     }
     let Some(pgdata) = pgdata else {
-        eprintln!("synodctl preflight: no data directory; pass -D or set PGDATA");
+        eprintln!("synod preflight: no data directory; pass -D or set PGDATA");
         return ExitCode::from(2);
     };
     let auto_reclone = status::config_setting(&pgdata, "synod.auto_reclone")
@@ -112,17 +112,17 @@ fn preflight_command(args: &[String]) -> ExitCode {
     match preflight::run(&options) {
         Ok(preflight::Outcome::NothingToDo) => ExitCode::SUCCESS,
         Ok(preflight::Outcome::Rewound { source }) => {
-            println!("synodctl preflight: rewound from {source}; the node will start as a standby");
+            println!("synod preflight: rewound from {source}; the node will start as a standby");
             ExitCode::SUCCESS
         }
         Ok(preflight::Outcome::Recloned { source }) => {
             println!(
-                "synodctl preflight: copied the data afresh from {source}; the node will start as a standby"
+                "synod preflight: copied the data afresh from {source}; the node will start as a standby"
             );
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("synodctl preflight: {e}");
+            eprintln!("synod preflight: {e}");
             ExitCode::FAILURE
         }
     }
@@ -130,7 +130,7 @@ fn preflight_command(args: &[String]) -> ExitCode {
 
 fn clone_command(args: &[String]) -> ExitCode {
     let usage_error = |message: &str| {
-        eprintln!("synodctl clone: {message}\n\n{USAGE}");
+        eprintln!("synod clone: {message}\n\n{USAGE}");
         ExitCode::from(2)
     };
     let mut pgdata = std::env::var_os("PGDATA").map(PathBuf::from);
@@ -175,7 +175,7 @@ fn clone_command(args: &[String]) -> ExitCode {
             match found {
                 Ok(source) => Some(source),
                 Err(e) => {
-                    eprintln!("synodctl clone: cannot find the primary through {target}: {e}");
+                    eprintln!("synod clone: cannot find the primary through {target}: {e}");
                     return ExitCode::FAILURE;
                 }
             }
@@ -216,10 +216,10 @@ fn clone_command(args: &[String]) -> ExitCode {
     match clone::run(&options) {
         Ok(report) => {
             for warning in &report.warnings {
-                eprintln!("synodctl clone: warning: {warning}");
+                eprintln!("synod clone: warning: {warning}");
             }
             println!(
-                "synodctl clone: created {} for member {} ({}); start the server, then run \
+                "synod clone: created {} for member {} ({}); start the server, then run \
                  SELECT synod.join()",
                 options.pgdata.display(),
                 options.node_id,
@@ -228,7 +228,7 @@ fn clone_command(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("synodctl clone: {e}");
+            eprintln!("synod clone: {e}");
             ExitCode::FAILURE
         }
     }
@@ -315,7 +315,7 @@ impl Contact {
     /// The member's status; on failure prints why and returns the exit code to use.
     fn fetch(&self, command: &str) -> Result<protocol::synod::v1::GetStatusResponse, ExitCode> {
         let fail = |e: &str, code: u8| {
-            eprintln!("synodctl {command}: {e}");
+            eprintln!("synod {command}: {e}");
             ExitCode::from(code)
         };
         // Flags win; otherwise a data directory names the files its member uses.
@@ -336,7 +336,7 @@ impl Contact {
 fn conninfo_command(args: &[String]) -> ExitCode {
     use cluster::routing::{ConninfoOptions, Target};
     let usage = |e: &str| {
-        eprintln!("synodctl conninfo: {e}\n\n{USAGE}");
+        eprintln!("synod conninfo: {e}\n\n{USAGE}");
         ExitCode::from(2)
     };
     let mut contact = Contact::new();
@@ -388,7 +388,7 @@ fn conninfo_command(args: &[String]) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            eprintln!("synodctl conninfo: {e}");
+            eprintln!("synod conninfo: {e}");
             ExitCode::FAILURE
         }
     }
@@ -403,13 +403,13 @@ fn status_command(args: &[String]) -> ExitCode {
             "--json" => json = true,
             flag if Contact::takes_value(flag) => {
                 let Some(value) = args.next() else {
-                    eprintln!("synodctl status: {arg} needs a value\n\n{USAGE}");
+                    eprintln!("synod status: {arg} needs a value\n\n{USAGE}");
                     return ExitCode::from(2);
                 };
                 contact.take(flag, value);
             }
             other => {
-                eprintln!("synodctl status: unknown option {other}\n\n{USAGE}");
+                eprintln!("synod status: unknown option {other}\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
@@ -423,7 +423,7 @@ fn status_command(args: &[String]) -> ExitCode {
         match serde_json::to_string_pretty(&view) {
             Ok(text) => println!("{text}"),
             Err(e) => {
-                eprintln!("synodctl status: {e}");
+                eprintln!("synod status: {e}");
                 return ExitCode::FAILURE;
             }
         }
@@ -439,7 +439,7 @@ fn status_command(args: &[String]) -> ExitCode {
 
 fn witness_command(args: &[String]) -> ExitCode {
     let usage_error = |message: &str| {
-        eprintln!("synodctl witness: {message}\n\n{USAGE}");
+        eprintln!("synod witness: {message}\n\n{USAGE}");
         ExitCode::from(2)
     };
     let (mut node_id, mut node_name, mut listen, mut data_dir) = (None, None, None, None);
@@ -537,17 +537,17 @@ fn witness_command(args: &[String]) -> ExitCode {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(e) => {
-            eprintln!("synodctl witness: cannot create runtime: {e}");
+            eprintln!("synod witness: cannot create runtime: {e}");
             return ExitCode::FAILURE;
         }
     };
     let result = runtime.block_on(witness::run(options, shutdown_signal(), |line| {
-        println!("synodctl witness: {line}");
+        println!("synod witness: {line}");
     }));
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("synodctl witness: {e}");
+            eprintln!("synod witness: {e}");
             ExitCode::FAILURE
         }
     }

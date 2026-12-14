@@ -1,4 +1,4 @@
-//! `synodctl preflight`: runs before the postmaster starts (systemd `ExecStartPre`).
+//! `synod preflight`: runs before the postmaster starts (systemd `ExecStartPre`).
 //!
 //! When the pg_synod worker found that this node's WAL diverged from the primary, it wrote
 //! `pg_synod/needs_rewind` with the primary's conninfo and shut the server down. Preflight then
@@ -91,7 +91,7 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
                 "pg_rewind failed with {status}; node files restored, retry later"
             ));
         }
-        eprintln!("synodctl preflight: pg_rewind failed with {status}; copying the data afresh");
+        eprintln!("synod preflight: pg_rewind failed with {status}; copying the data afresh");
         write_marker(&pgdata.join(RECLONE_MARKER), &source)
             .map_err(|e| format!("writing {RECLONE_MARKER}: {e}"))?;
         fs::remove_file(&marker)

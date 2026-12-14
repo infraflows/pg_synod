@@ -18,7 +18,7 @@ expect_eq "/primary on pg1" "$(http_code 1 /primary)" 200
 expect_eq "/replica on pg2" "$(http_code 2 /replica)" 200
 check "the leader exports metrics" 'curl -s http://127.0.0.1:$(http_port 1)/metrics | grep -q "^synod_role{role=\"primary\"} 1$"'
 
-CONNINFO=$("$SYNODCTL" conninfo --address "$(raft_addr 2)" --dbname postgres --user postgres)
+CONNINFO=$("$SYNOD" conninfo --address "$(raft_addr 2)" --dbname postgres --user postgres)
 q 1 "CREATE TABLE t(v int); INSERT INTO t SELECT generate_series(1, 100)" >/dev/null
 expect_eq "the primary conninfo lands on pg1" "$("$BIN/psql" "$CONNINFO" -XAtc "SHOW synod.node_name")" pg1
 

@@ -21,7 +21,7 @@ pg_synod 是一个 PostgreSQL 扩展，目标与 MySQL Group Replication（MGR�
 | 决策 | 结论 |
 |---|---|
 | 主库重启后的行为 | 一律以备库身份启动，重新选主，因此必然切换 timeline |
-| 降级、rewind 与重建 | 依赖 systemd：`ExecStartPre = synodctl preflight` |
+| 降级、rewind 与重建 | 依赖 systemd：`ExecStartPre = synod preflight` |
 | 最低 PG 版本 | PG15 |
 | 共识库 | openraft |
 
@@ -46,7 +46,7 @@ pg_synod 是一个 PostgreSQL 扩展，目标与 MySQL Group Replication（MGR�
 │   managed.conf   由控制器独占维护，被 include_if_exists 引用  │
 │   needs_rewind   标记文件，交给 preflight 处理                │
 └───────────────────────────────────────────────────────────────┘
-       ▲ systemd ExecStartPre = synodctl preflight（无状态执行器：rewind）；新成员由 synodctl clone 创建
+       ▲ systemd ExecStartPre = synod preflight（无状态执行器：rewind）；新成员由 synod clone 创建
 ```
 
 要点：
@@ -175,7 +175,7 @@ crates/
   protocol/         由 `make proto` 生成的 prost/tonic 代码，外加与 cluster 类型的转换
   pg_synod/         pgrx 扩展（包名须与扩展名一致），见第 8 节
 bin/
-  synodctl/         命令行：preflight、clone、status、conninfo、witness
+  synod/         命令行：preflight、clone、status、conninfo、witness
 ```
 
 约定：
@@ -213,9 +213,9 @@ bin/
 
 - `postgresql.conf` 包含 `include_if_exists = 'pg_synod/managed.conf'`；`primary_conninfo`、`primary_slot_name`、`synchronous_standby_names` 不能在其他地方设置（`pg_basebackup -R` 会写入 `postgresql.auto.conf`，不要用 `-R`）。
 - 开启 data checksums 或 `wal_log_hints`（pg_rewind 需要；PG18 默认开启 checksums）。
-- systemd：`ExecStartPre=synodctl preflight -D $PGDATA`（pg_rewind、pg_basebackup 不在 PATH 中时加 `--pg-rewind`、`--pg-basebackup`），`Restart=always`。降级、rewind 和重建都通过“关机 → 由 systemd 拉起”完成。
+- systemd：`ExecStartPre=synod preflight -D $PGDATA`（pg_rewind、pg_basebackup 不在 PATH 中时加 `--pg-rewind`、`--pg-basebackup`），`Restart=always`。降级、rewind 和重建都通过“关机 → 由 systemd 拉起”完成。
 
-**`synodctl preflight`。** 发现 `needs_rewind` 时调用 pg_rewind；先把本节点的配置文件和 `pg_synod/` 目录（Raft 身份与日志）保存到数据目录旁边，rewind 后恢复，避免被源节点的同名文件覆盖；完成后留下 `standby.signal`。中途中断的运行会在下次从保存的副本恢复。pg_rewind 失败时，若 `synod.auto_reclone` 开启（默认），改为重新 clone。发现 `needs_reclone` 时重新 clone，见下文“自动重新入组”。
+**`synod preflight`。** 发现 `needs_rewind` 时调用 pg_rewind；先把本节点的配置文件和 `pg_synod/` 目录（Raft 身份与日志）保存到数据目录旁边，rewind 后恢复，避免被源节点的同名文件覆盖；完成后留下 `standby.signal`。中途中断的运行会在下次从保存的副本恢复。pg_rewind 失败时，若 `synod.auto_reclone` 开启（默认），改为重新 clone。发现 `needs_reclone` 时重新 clone，见下文“自动重新入组”。
 
 **自动重新入组。** 旧主库重启后由安全启动转为备库，WAL 分叉时自动 rewind，这些前面已经说明。剩下两种情况原来需要人工重新 clone，现在也自动完成：
 
@@ -226,14 +226,14 @@ preflight 用 pg_basebackup 把主库数据复制到数据目录内部的 `pg_sy
 
 实测（三个 PG18 数据节点 + witness，主库 `max_slot_wal_keep_size = 32MB`）：停掉 pg2，主库写入约 100 MB WAL 后 pg2 的槽失效，主库自动重建槽。pg2 重启后报 “requested WAL segment … has already been removed”，约 10 s（`reclone_after = 10s`）后请求重建并关机。preflight 重新 clone 后，pg2 立即恢复流复制，数据行数与主库一致，节点身份不变，集群健康。
 
-**`synodctl clone`。** 从现有成员创建新成员的数据目录，最好从主库复制（原因见下文的复制槽）。`--target` 给出任一成员的组通信地址，clone 会向它查询当前主库，用主库的复制连接串（成员的 `synod.replication_conninfo`）复制，主库更替进行中时拒绝；访问组通信端口需要的 TLS 和集群密钥参数与 `synodctl status` 相同。`--source` 直接给出复制源的连接串。两者只能给一个：
+**`synod clone`。** 从现有成员创建新成员的数据目录，最好从主库复制（原因见下文的复制槽）。`--target` 给出任一成员的组通信地址，clone 会向它查询当前主库，用主库的复制连接串（成员的 `synod.replication_conninfo`）复制，主库更替进行中时拒绝；访问组通信端口需要的 TLS 和集群密钥参数与 `synod status` 相同。`--source` 直接给出复制源的连接串。两者只能给一个：
 
 ```bash
-synodctl clone -D /data/pg2 --target 10.0.0.3:7432 --auth-secret-file /etc/synod/cluster.secret \
+synod clone -D /data/pg2 --target 10.0.0.3:7432 --auth-secret-file /etc/synod/cluster.secret \
   --node-id 2 --node-name pg2 --local-address 10.0.0.2:7432 \
   --replication-conninfo "host=10.0.0.2 port=5432 user=replicator"
 # 或者指定复制源：
-synodctl clone -D /data/pg2 --source "host=10.0.0.1 port=5432 user=replicator" \
+synod clone -D /data/pg2 --source "host=10.0.0.1 port=5432 user=replicator" \
   --node-id 2 --node-name pg2 --local-address 10.0.0.2:7432 \
   --replication-conninfo "host=10.0.0.2 port=5432 user=replicator" [--set port=5433]
 pg_ctl -D /data/pg2 start
@@ -246,21 +246,21 @@ psql -c "SELECT synod.join()"
 
 为了不误删这种还没有成员认领的槽，主库删除不属于任何成员的 `synod_` 槽之前会等它闲置满 1 小时（第一次发现时记一条日志），失效的槽（WAL 已丢失）立即删除。被移除成员的槽、旧主库降级后留下的槽同样按这个规则处理；备库每分钟检查一次，清理留在本机的这类槽。
 
-**`synodctl status`。** 显示某个成员看到的集群状态并给出健康结论：
+**`synod status`。** 显示某个成员看到的集群状态并给出健康结论：
 
 ```bash
-synodctl status -D /data/pg1          # 从数据目录的配置里读取 synod.local_address
-synodctl status --address 10.0.0.2:7432 --json
+synod status -D /data/pg1          # 从数据目录的配置里读取 synod.local_address
+synod status --address 10.0.0.2:7432 --json
 ```
 
 内容包括：集群 ID、Raft leader、主库、任期与时间线、同步配置（及未确认的变更数）、进行中的主库更替（阶段、被替换的主库、各节点上报的位置、胜者），以及每个成员的角色、运维状态、运行状态（primary / streaming / standby / read-write / witness / unreachable）、WAL 位置、相对主库的落后字节数和最近一次心跳的时间。心跳只到达 leader，非 leader 成员会把请求转发给 leader。
 
 健康结论列出问题：未引导、没有 Raft leader、主库更替进行中、成员不可达（超过 3 秒没有心跳）、备库未在流复制、非主库可写、同步配置变更未确认、宽松模式下已降级为异步复制、主库不在首选 zone。退出码：0 健康，1 降级，2 用法错误，3 无法连接，便于接入监控。
 
-**`synodctl witness`。** 只投票、不运行 PG 的 Raft 成员，用于两个数据节点（例如两机房各一个）时凑出奇数票：
+**`synod witness`。** 只投票、不运行 PG 的 Raft 成员，用于两个数据节点（例如两机房各一个）时凑出奇数票：
 
 ```bash
-synodctl witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
+synod witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
   --data-dir /var/lib/synod-witness --seed 10.0.0.1:7432 \
   --auth-secret-file /etc/synod/cluster.secret
 ```
@@ -280,7 +280,7 @@ synodctl witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
 | 整个集群重启 | 全部以备库启动，自动选出主库 |
 | 旧主库有未复制的 WAL | 识别分叉、请求 rewind 并关机；preflight 执行 pg_rewind（分叉点与集群记录一致）后重新入组 |
 
-**同步模式。** 默认 strict：提交必须得到 k 个同步备库确认，RPO = 0。`SELECT synod.set_sync_mode('relaxed')` 切换到宽松模式：主库健康、而所有候选备库（Voter，不含主库）连续 `failover_timeout` 都没有在流复制（心跳新鲜、处于恢复中且 wal_receiver 在流复制）时，leader 提交 `SetSyncDegraded`，同步配置经普通的配置变更改成 k = 0，主库按异步复制继续写入；任一候选备库恢复流复制后自动退出降级。降级本身就是一次配置变更，覆盖条件随之变为“需要旧主库自己的上报”，所以降级期间主库宕机不会自动故障转移，因为只有它拥有降级期间的提交。切回 strict 立即退出降级。`synodctl status` 和 `synod.cluster_status()` 显示模式与是否降级，降级会列为问题。
+**同步模式。** 默认 strict：提交必须得到 k 个同步备库确认，RPO = 0。`SELECT synod.set_sync_mode('relaxed')` 切换到宽松模式：主库健康、而所有候选备库（Voter，不含主库）连续 `failover_timeout` 都没有在流复制（心跳新鲜、处于恢复中且 wal_receiver 在流复制）时，leader 提交 `SetSyncDegraded`，同步配置经普通的配置变更改成 k = 0，主库按异步复制继续写入；任一候选备库恢复流复制后自动退出降级。降级本身就是一次配置变更，覆盖条件随之变为“需要旧主库自己的上报”，所以降级期间主库宕机不会自动故障转移，因为只有它拥有降级期间的提交。切回 strict 立即退出降级。`synod status` 和 `synod.cluster_status()` 显示模式与是否降级，降级会列为问题。
 
 实测（两个 PG18 数据节点 + witness，relaxed）：硬杀 pg1，9 s 后 pg2 提升，再过 5 s 降级，第 14 s 写入成功；pg1 重启后同步恢复。
 
@@ -311,11 +311,11 @@ synodctl witness --node-id 9 --node-name witness --listen 10.0.0.9:7432 \
 
 建议的告警：`synod_pg_up == 0`；`max(synod_role{role="primary"}) == 0` 持续超过 30 s（没有主库）；`synod_sync_degraded == 1`；`synod_member_replay_lag_bytes` 过大；`synod_member_heartbeat_age_seconds > 3`；`increase(synod_cluster_term[1h]) > 0`（发生过主库更替）。
 
-端点运行在 pg_synod 进程的 tokio 运行时里，判定只用组通信层已有的信息：控制器每个周期上报的本地状态、租约和集群状态。故障转移期间没有成员通过 `/primary`。`synodctl witness --http <addr>` 让 witness 提供同样的端点。
+端点运行在 pg_synod 进程的 tokio 运行时里，判定只用组通信层已有的信息：控制器每个周期上报的本地状态、租约和集群状态。故障转移期间没有成员通过 `/primary`。`synod witness --http <addr>` 让 witness 提供同样的端点。
 
 端点本身不做认证，但能看到成员、角色和复制延迟等拓扑信息，所以可以从两方面收紧：
 
-- **HTTPS**：同时设置 `synod.http_cert_file` 和 `synod.http_key_file`（PEM，相对路径相对于数据目录）后只提供 HTTPS，明文请求得不到回答。不要求客户端证书：负载均衡和监控只是读健康状态，不需要证明身份。HAProxy 用 `check-ssl`（必要时加 `verify required ca-file …`），Prometheus 用 `scheme: https`。证书放在数据目录里时，`synodctl clone` 会把它连同配置一起带到新成员；证书需要包含各成员的地址，或者每个成员换成自己的证书。
+- **HTTPS**：同时设置 `synod.http_cert_file` 和 `synod.http_key_file`（PEM，相对路径相对于数据目录）后只提供 HTTPS，明文请求得不到回答。不要求客户端证书：负载均衡和监控只是读健康状态，不需要证明身份。HAProxy 用 `check-ssl`（必要时加 `verify required ca-file …`），Prometheus 用 `scheme: https`。证书放在数据目录里时，`synod clone` 会把它连同配置一起带到新成员；证书需要包含各成员的地址，或者每个成员换成自己的证书。
 - **来源白名单**：`synod.http_allow` 列出允许访问的 IP 地址和 CIDR 网段（逗号或空格分隔，例如 `10.0.0.0/8, 192.168.1.5, ::1`），IPv4 客户端经双栈套接字到来时按 IPv4 地址匹配。其他地址的连接在读取请求之前就被关闭，不会得到任何回答，TLS 握手也不进行。留空则不限制。
 
 这三个设置都只在启动时读取。witness 对应 `--http-cert`、`--http-key`、`--http-allow`。
@@ -336,7 +336,7 @@ listen primary
 **libpq 路由。** 不用代理时，客户端可以用多主机连接串，配合 `target_session_attrs` 自己找到主库：
 
 ```bash
-synodctl conninfo -D /data/pg1 --dbname app --user alice
+synod conninfo -D /data/pg1 --dbname app --user alice
 # host=10.0.0.1,10.0.0.2,10.0.0.3 port=5432,5432,5432 dbname=app user=alice target_session_attrs=read-write connect_timeout=3
 psql -c "SELECT synod.conninfo('standby', 'app', 'alice', load_balance => true)"
 ```
@@ -381,7 +381,7 @@ VIP 有两种做法：
 
 - 选主时，在持有最新 WAL 的成员之间优先选 zone 排名靠前的（未列出的 zone 排在所有列出的之后），然后才比较是否旧主库、weight 和 id。不会为了 zone 选一个 WAL 更少的成员。
 - 自动回切：`failback_after_ms` 大于 0 时，若主库所在 zone 不是最优，而更优 zone 里有一个 Online 的 Voter 心跳新鲜、正在流复制、flush 落后主库不超过 16 MiB，并且对同一目标连续满足该时长，Raft leader 就发起计划内切换把主库切过去。主库更替期间、降级时、主库不健康时不会回切；换 leader 或任期变化后重新计时。
-- `synodctl status` 显示每个成员的 zone 和优先级；主库不在首选 zone 时列为问题。`synod_node_info` 带 zone 标签；`conninfo --zone` 把同 zone 的成员排在前面。
+- `synod status` 显示每个成员的 zone 和优先级；主库不在首选 zone 时列为问题。`synod_node_info` 带 zone 标签；`conninfo --zone` 把同 zone 的成员排在前面。
 - 同步提交的 quorum（`ANY k`）不区分 zone，跨 zone 的提交保证要靠成员分布和 k 来保障。
 
 实测（三个 PG18 数据节点：pg1、pg3 在 dc1，pg2 在 dc2；witness；用一个循环代替 systemd 拉起关机的成员）：
@@ -396,23 +396,23 @@ VIP 有两种做法：
 
 **权限。** 管理函数只允许超级用户执行。`synod.version()`、`local_status()`、`members()`、`cluster_status()`、`settings()` 授权给 `pg_monitor`。`last_commit_lsn()`、`wait_for_lsn()`、`wait_for_primary()`、`conninfo()` 授权给 PUBLIC，应用账号可以直接使用读一致性和连接串。
 
-**mTLS。** `synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file` 三个都设置时，组通信端口只接受由该 CA 签发证书的客户端，节点间的 Raft、心跳、转发以及会话进程到本机的调用都走双向 TLS；三个都不设为明文，只设一部分会拒绝启动。相对路径相对于数据目录。证书需要包含成员地址的 SAN，并同时允许 serverAuth 和 clientAuth。`synodctl status -D` 从数据目录的配置读取这三个设置，也可以用 `--tls-ca`、`--tls-cert`、`--tls-key` 显式指定；`synodctl witness` 用同样的参数。
+**mTLS。** `synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file` 三个都设置时，组通信端口只接受由该 CA 签发证书的客户端，节点间的 Raft、心跳、转发以及会话进程到本机的调用都走双向 TLS；三个都不设为明文，只设一部分会拒绝启动。相对路径相对于数据目录。证书需要包含成员地址的 SAN，并同时允许 serverAuth 和 clientAuth。`synod status -D` 从数据目录的配置读取这三个设置，也可以用 `--tls-ca`、`--tls-cert`、`--tls-key` 显式指定；`synod witness` 用同样的参数。
 
-实测：mTLS 集群正常组建、故障转移；不带证书的明文客户端被拒绝（`synodctl status` 退出码 3）。
+实测：mTLS 集群正常组建、故障转移；不带证书的明文客户端被拒绝（`synod status` 退出码 3）。
 
-**集群密钥。** `synod.auth_secret_file` 指向一个密钥文件后，组通信端口上的每个调用都要证明调用方知道密钥，否则返回 `Unauthenticated`。节点间的 Raft、心跳、转发，会话进程到本机的调用，以及 synodctl 和 witness 的调用都包括在内。
+**集群密钥。** `synod.auth_secret_file` 指向一个密钥文件后，组通信端口上的每个调用都要证明调用方知道密钥，否则返回 `Unauthenticated`。节点间的 Raft、心跳、转发，会话进程到本机的调用，以及 synod 和 witness 的调用都包括在内。
 
 - 证明方式：请求头 `synod-auth` 携带调用时的毫秒时间戳和用密钥对时间戳算出的 HMAC-SHA256，服务端用常数时间比较，并要求时间戳与本机时钟相差不超过 2 分钟。密钥本身不在网络上传输，被动监听拿不到它。
 - 局限：没有 TLS 时，请求内容仍可被窃听，截获的请求在 2 分钟窗口内可以被重放。所以密钥只用于证明身份，生产环境建议与 mTLS 一起使用。
-- 文件格式：每行一个密钥，至少 16 字节，空行和 `#` 开头的行被忽略。文件对其他用户不能有任何权限，组最多可读（至多 0640），与 PostgreSQL 对私钥文件的要求一致。相对路径相对于数据目录。文件放在数据目录里时，`synodctl clone` 用 pg_basebackup 复制数据目录会把它一起带到新成员。
-- 轮换：用第一行的密钥签名，用任意一行的密钥都能验证，所以可以不停机轮换。先在所有成员（以及 witness 和 synodctl 用的文件）上把新密钥加为第二行，然后把新密钥移到第一行，最后删掉旧密钥；每一步之后对 PG 执行 `pg_reload_conf()`，对 witness 发送 SIGHUP。重载时文件不可用会保留原来的密钥并给出警告。从无到有地启用密钥也可以靠重载完成，但在所有成员都启用之前，未启用的成员会被已启用的成员拒绝。
-- `synodctl status -D` 从数据目录的配置读取 `synod.auth_secret_file`，也可以用 `--auth-secret-file` 指定；`synodctl witness` 用同样的参数。
+- 文件格式：每行一个密钥，至少 16 字节，空行和 `#` 开头的行被忽略。文件对其他用户不能有任何权限，组最多可读（至多 0640），与 PostgreSQL 对私钥文件的要求一致。相对路径相对于数据目录。文件放在数据目录里时，`synod clone` 用 pg_basebackup 复制数据目录会把它一起带到新成员。
+- 轮换：用第一行的密钥签名，用任意一行的密钥都能验证，所以可以不停机轮换。先在所有成员（以及 witness 和 synod 用的文件）上把新密钥加为第二行，然后把新密钥移到第一行，最后删掉旧密钥；每一步之后对 PG 执行 `pg_reload_conf()`，对 witness 发送 SIGHUP。重载时文件不可用会保留原来的密钥并给出警告。从无到有地启用密钥也可以靠重载完成，但在所有成员都启用之前，未启用的成员会被已启用的成员拒绝。
+- `synod status -D` 从数据目录的配置读取 `synod.auth_secret_file`，也可以用 `--auth-secret-file` 指定；`synod witness` 用同样的参数。
 
 **拒绝不安全的监听。** 组通信端口不在回环地址上，又既没有 mTLS 也没有集群密钥时，能连到端口的人就能提交任意命令、接管集群，所以节点拒绝启动组通信（PG 日志中报错，worker 退出后由 postmaster 重试）。确实需要时可以显式设置 `synod.allow_insecure = on`；witness 对应 `--allow-insecure`。监听在 127.0.0.1 等回环地址上的单机测试不受影响。
 
 HTTP 健康端点和 `/metrics` 是无认证的只读接口，会暴露成员、角色和复制延迟等拓扑信息。监控系统应该通过它们获取状态，不需要拿到集群密钥。需要保密时，可以用 HTTPS 和来源白名单收紧，见前文“HTTP 健康端点”。
 
-实测（e2e `auth.sh`）：三个成员和 witness 用密钥组建集群，克隆出的成员自带密钥文件；不带密钥和带错误密钥的 `synodctl status` 都被拒绝（退出码 3）；在 0.0.0.0 上不带保护的 witness 拒绝启动；按上面的步骤轮换密钥后旧密钥被拒绝，之后主库崩溃仍能正常故障转移。
+实测（e2e `auth.sh`）：三个成员和 witness 用密钥组建集群，克隆出的成员自带密钥文件；不带密钥和带错误密钥的 `synod status` 都被拒绝（退出码 3）；在 0.0.0.0 上不带保护的 witness 拒绝启动；按上面的步骤轮换密钥后旧密钥被拒绝，之后主库崩溃仍能正常故障转移。
 
 **逻辑复制槽故障转移（PG17+）。** `synod.failover_slots = on` 时，用 `failover = true` 创建的逻辑槽在故障转移后保留：
 
@@ -444,7 +444,7 @@ make matrix           # pg-check 依次跑 PG15、16、17、18（需先 cargo pg
 make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只跑指定的
 ```
 
-**端到端测试。** `tests/e2e` 下每个脚本在临时目录里搭一个真实集群（几个 PG 实例、一个 witness，需要时再加一个模拟进程管理器的 supervisor 循环），覆盖一个场景，全部通过 `synodctl` 和 SQL 操作和检查：
+**端到端测试。** `tests/e2e` 下每个脚本在临时目录里搭一个真实集群（几个 PG 实例、一个 witness，需要时再加一个模拟进程管理器的 supervisor 循环），覆盖一个场景，全部通过 `synod` 和 SQL 操作和检查：
 
 | 脚本 | 场景 |
 |---|---|
@@ -456,7 +456,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `settings-zones.sh` | 集群设置与机房优先级、回切 |
 | `callbacks.sh` | 回调脚本和 `contrib/callbacks/vip.sh` 搬移 VIP（`ip` 命令用假脚本代替） |
 | `flow-control.sh` | 备库回放落后时限流，滞后保持有界 |
-| `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synodctl` 用管理员证书访问，明文访问被拒 |
+| `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synod` 用管理员证书访问，明文访问被拒 |
 | `http-security.sh` | HTTP 端点只走 HTTPS（成员和 witness），白名单外的客户端得不到回答；`clone --target` 指向备库时仍从主库复制，WAL 预留在主库上 |
 | `auth.sh` | 集群密钥下的组建、克隆带上密钥文件、无密钥或错误密钥被拒、不安全监听被拒、在线轮换后故障转移 |
 
@@ -466,7 +466,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 
 **故障注入测试。** `tests/fault` 在 Linux 上以 root 运行（`make fault PG=pg18`，`FAULT="partition-primary"` 只跑指定的），在网络、时钟、进程和磁盘层面制造进程崩溃之外的故障：
 
-- 拓扑：3 个成员、witness 和客户端各在一个网络命名空间里，经一个专用 hub 命名空间里的网桥互联，地址为 `10.231.0.N`。所有规则都在这些命名空间内部，不改宿主机的防火墙、路由和网卡。PostgreSQL 以 `FAULT_USER`（默认 nobody）运行，`make fault` 先把 PG（装好 pg_synod）和 synodctl 拷贝到 `FAULT_ROOT`（默认 `/opt/synod-fault`）。
+- 拓扑：3 个成员、witness 和客户端各在一个网络命名空间里，经一个专用 hub 命名空间里的网桥互联，地址为 `10.231.0.N`。所有规则都在这些命名空间内部，不改宿主机的防火墙、路由和网卡。PostgreSQL 以 `FAULT_USER`（默认 nobody）运行，`make fault` 先把 PG（装好 pg_synod）和 synod 拷贝到 `FAULT_ROOT`（默认 `/opt/synod-fault`）。
 - 故障：iptables 双向或单向切断两个节点之间的链路，或者把一个节点与其他成员全部隔开（客户端仍能连到它，就像少数派一侧的应用）；tc netem 制造丢包和延迟；SIGSTOP/SIGCONT 冻结整个 PG 服务器，PostgreSQL 的每个子进程都自成进程组，所以要逐个发信号；libfaketime 让一个成员的时钟变慢，或者只让墙上时钟跳变；把 `pg_wal` 放在一个 loop 挂载的小文件系统上并写满。
 - 校验：写入程序经多主机连接串（`target_session_attrs=read-write`）不断插入递增的 id，每个事务单独提交，提交返回成功的记为已确认，失败或超时的记为结果未知。故障全部恢复、集群健康后检查：已确认的 id 全在主库上，没有从未写入过的 id，每个成员的行数与 id 之和都与主库一致。
 
@@ -557,7 +557,7 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 - 需要更高级别的命令，在 leader 写入日志之前就被拒绝（状态机里也会再检查一遍），所以仍在旧版本上的成员永远不会读到解不开的条目；
 - 级别只升不降：提升之后，低版本的程序拒绝启动，也不能加入。所以在最后一个成员升级之前，都可以回退到旧版本。
 
-`synodctl status` 显示集群级别，升级进行中会列出已经在新版本上的成员；`synod.cluster_status()` 和 `synod.members()` 也带 level 列。
+`synod status` 显示集群级别，升级进行中会列出已经在新版本上的成员；`synod.cluster_status()` 和 `synod.members()` 也带 level 列。
 
 **扩展 SQL 的版本。** 扩展版本即 workspace 的版本（当前 0.1.0，第一个格式稳定的版本）。每个版本 pgrx 生成的 SQL 冻结在 `crates/pg_synod/sql/frozen/pg_synod--<版本>.sql`。版本之间的升级脚本放在 `crates/pg_synod/sql/pg_synod--<旧>--<新>.sql`，`cargo pgrx install` 会把它们一并安装。`make extension-check`（包含在 `make check` 中）在临时 PG 里比较数据库目录：函数签名、返回类型、默认值、易变性、严格性、并行安全性、权限、扩展成员对象和 schema 权限。它检查两件事：
 
@@ -577,7 +577,7 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 **滚动升级步骤**（每个成员都需要重启 PG，因为扩展通过 shared_preload_libraries 加载）：
 
-1. 逐个升级备库和 witness：安装新版本，重启，等它重新流复制（`synodctl status` 健康）；
+1. 逐个升级备库和 witness：安装新版本，重启，等它重新流复制（`synod status` 健康）；
 2. `synod.switchover(...)` 把主库切到已升级的成员；
 3. 升级旧主库；
 4. 最后一个成员升级后，leader 自动提升集群级别；

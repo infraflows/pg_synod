@@ -257,7 +257,7 @@ impl ControlLoop {
                 match files::request_rewind(&self.data_dir, &source_conninfo) {
                     Ok(()) => {
                         log!(
-                            "pg_synod: this node's WAL diverged from the primary; shutting down for synodctl preflight to rewind it"
+                            "pg_synod: this node's WAL diverged from the primary; shutting down for synod preflight to rewind it"
                         );
                         self.stop_server();
                     }
@@ -269,7 +269,7 @@ impl ControlLoop {
                 match files::request_reclone(&self.data_dir, &source_conninfo) {
                     Ok(()) => {
                         log!(
-                            "pg_synod: this standby has not streamed from the primary for {:?}; shutting down for synodctl preflight to copy the data directory afresh",
+                            "pg_synod: this standby has not streamed from the primary for {:?}; shutting down for synod preflight to copy the data directory afresh",
                             self.streamed_at.elapsed()
                         );
                         self.stop_server();

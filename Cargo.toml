@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cluster", "crates/consensus", "crates/protocol", "crates/pg_synod", "bin/synodctl"]
+members = ["crates/cluster", "crates/consensus", "crates/protocol", "crates/pg_synod", "bin/synod"]
 
 [workspace.package]
 version = "0.1.0"

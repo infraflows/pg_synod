@@ -57,21 +57,21 @@ matrix:
 # End-to-end tests against real clusters on $(PG): all of them, or E2E="failover relaxed".
 E2E ?=
 e2e:
-	cargo build -p synodctl
+	cargo build -p synod
 	cd crates/pg_synod && cargo pgrx install --pg-config $(PG_CONFIG)
 	PG_CONFIG=$(PG_CONFIG) tests/e2e/run.sh $(E2E)
 
 # Fault injection tests on $(PG) (Linux, as root): all of them, or FAULT="partition-primary".
-# PostgreSQL with pg_synod, and synodctl, are copied to FAULT_ROOT, which the user the
+# PostgreSQL with pg_synod, and synod, are copied to FAULT_ROOT, which the user the
 # servers run as (FAULT_USER, default nobody) can read.
 FAULT ?=
 FAULT_ROOT ?= /opt/synod-fault
 fault:
-	cargo build -p synodctl
+	cargo build -p synod
 	mkdir -p $(FAULT_ROOT)/pg $(FAULT_ROOT)/bin
 	rsync -a --delete "$$(dirname "$$(dirname "$(PG_CONFIG)")")/" $(FAULT_ROOT)/pg/
 	cd crates/pg_synod && cargo pgrx install --pg-config $(FAULT_ROOT)/pg/bin/pg_config
-	install -m 755 target/debug/synodctl $(FAULT_ROOT)/bin/synodctl
+	install -m 755 target/debug/synod $(FAULT_ROOT)/bin/synod
 	FAULT_ROOT=$(FAULT_ROOT) tests/fault/run.sh $(FAULT)
 
 # Full local gate.

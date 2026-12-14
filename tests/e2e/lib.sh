@@ -1,4 +1,4 @@
-# Shared helpers for the end-to-end tests: real PostgreSQL members, a witness and synodctl,
+# Shared helpers for the end-to-end tests: real PostgreSQL members, a witness and synod,
 # all on this machine. Sourced by every test; bash 3.2 compatible (macOS).
 #
 # A test builds a cluster with the helpers below and states what must hold with `check`,
@@ -7,7 +7,7 @@
 #
 # Environment:
 #   PG_CONFIG      pg_config of the PostgreSQL to test (required), with pg_synod installed
-#   SYNODCTL       synodctl binary (default: target/debug/synodctl)
+#   SYNOD       synod binary (default: target/debug/synod)
 #   E2E_PORT_BASE  first port (default 25400): member N uses base+N for PostgreSQL,
 #                  base+100+N for group communication and base+200+N for HTTP
 #   E2E_KEEP       keep the work directory even when the test passes
@@ -18,21 +18,21 @@ E2E_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 : "${PG_CONFIG:?set PG_CONFIG to the pg_config of the PostgreSQL to test}"
 BIN=$("$PG_CONFIG" --bindir)
 PG_MAJOR=$("$PG_CONFIG" --version | sed 's/^PostgreSQL \([0-9]*\).*/\1/')
-SYNODCTL=${SYNODCTL:-$E2E_ROOT/target/debug/synodctl}
+SYNOD=${SYNOD:-$E2E_ROOT/target/debug/synod}
 PORT_BASE=${E2E_PORT_BASE:-25400}
 TEST_NAME=$(basename "$0" .sh)
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/synod-e2e.XXXXXX")
 SOCK=$WORK/sock
 mkdir -p "$SOCK"
 export PGOPTIONS='-c statement_timeout=30s'
-# Extra synodctl arguments for status and conninfo, e.g. TLS files.
+# Extra synod arguments for status and conninfo, e.g. TLS files.
 CTL_ARGS=${CTL_ARGS:-}
 # Members started so far, and background processes to stop at the end.
 NODES=""
 CHILD_PIDS=""
 PASSED=""
 
-[ -x "$SYNODCTL" ] || { echo "no synodctl at $SYNODCTL; run cargo build -p synodctl" >&2; exit 2; }
+[ -x "$SYNOD" ] || { echo "no synod at $SYNOD; run cargo build -p synod" >&2; exit 2; }
 [ -f "$("$PG_CONFIG" --sharedir)/extension/pg_synod.control" ] ||
     { echo "pg_synod is not installed for $PG_CONFIG; run cargo pgrx install" >&2; exit 2; }
 
@@ -101,7 +101,7 @@ waitfor() {
     say "ok: $what ($(($(date +%s) - start))s)"
 }
 
-# The settings every member shares; member-specific ones come from synodctl clone.
+# The settings every member shares; member-specific ones come from synod clone.
 member_conf() {
     local n=$1
     cat <<EOF
@@ -134,7 +134,7 @@ stop_pg() {
 is_running() { "$BIN/pg_ctl" -D "$(datadir "$1")" status >/dev/null 2>&1; }
 
 preflight() {
-    "$SYNODCTL" preflight -D "$(datadir "$1")" --pg-rewind "$BIN/pg_rewind" \
+    "$SYNOD" preflight -D "$(datadir "$1")" --pg-rewind "$BIN/pg_rewind" \
         --pg-basebackup "$BIN/pg_basebackup"
 }
 
@@ -157,7 +157,7 @@ init_primary() {
     q "$n" "SELECT synod.bootstrap()" | grep -q bootstrapped || fail "bootstrap pg$n"
 }
 
-# add_member N [SYNODCTL-CLONE-ARGS...]: clones member N from pg1 and joins it; with
+# add_member N [SYNOD-CLONE-ARGS...]: clones member N from pg1 and joins it; with
 # CLONE_TARGET set, from the primary that the member at that address names.
 add_member() {
     local n=$1
@@ -165,7 +165,7 @@ add_member() {
     shift
     # shellcheck disable=SC2206
     [ -n "${CLONE_TARGET:-}" ] && from=(--target "$CLONE_TARGET" $CTL_ARGS)
-    "$SYNODCTL" clone -D "$(datadir "$n")" "${from[@]}" \
+    "$SYNOD" clone -D "$(datadir "$n")" "${from[@]}" \
         --node-id "$n" --node-name "pg$n" --local-address "$(raft_addr "$n")" \
         --replication-conninfo "host=$SOCK port=$(pg_port "$n") user=postgres" \
         --set "port=$(pg_port "$n")" --set "synod.http_address=127.0.0.1:$(http_port "$n")" \
@@ -177,9 +177,9 @@ add_member() {
     q "$n" "SELECT synod.join()" | grep -q joined || fail "pg$n joins"
 }
 
-# start_witness [SYNODCTL-WITNESS-ARGS...]: member 9, without PostgreSQL.
+# start_witness [SYNOD-WITNESS-ARGS...]: member 9, without PostgreSQL.
 start_witness() {
-    "$SYNODCTL" witness --node-id 9 --node-name witness --listen "$(raft_addr 9)" \
+    "$SYNOD" witness --node-id 9 --node-name witness --listen "$(raft_addr 9)" \
         --http "127.0.0.1:$(http_port 9)" --data-dir "$WORK/w" --seed "$(raft_addr 1)" "$@" \
         >"$WORK/witness.log" 2>&1 &
     WITNESS_PID=$!
@@ -212,7 +212,7 @@ status_json() {
     local n rc
     for n in $NODES 9; do
         # shellcheck disable=SC2086
-        "$SYNODCTL" status --address "$(raft_addr "$n")" $CTL_ARGS --json >"$WORK/status.json" 2>/dev/null
+        "$SYNOD" status --address "$(raft_addr "$n")" $CTL_ARGS --json >"$WORK/status.json" 2>/dev/null
         rc=$?
         # Exit code 1 still prints the status of a degraded cluster.
         if [ "$rc" -le 1 ] && [ -s "$WORK/status.json" ]; then
@@ -231,7 +231,7 @@ healthy() {
     local n
     for n in $NODES; do
         # shellcheck disable=SC2086
-        if "$SYNODCTL" status --address "$(raft_addr "$n")" $CTL_ARGS >/dev/null 2>&1; then return 0; fi
+        if "$SYNOD" status --address "$(raft_addr "$n")" $CTL_ARGS >/dev/null 2>&1; then return 0; fi
     done
     return 1
 }

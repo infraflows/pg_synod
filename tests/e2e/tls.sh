@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mutual TLS between members: the cluster forms and fails over over TLS, synodctl reads the
+# Mutual TLS between members: the cluster forms and fails over over TLS, synod reads the
 # TLS files from a data directory, and a plaintext client is refused.
 source "$(dirname "$0")/lib.sh"
 
@@ -42,8 +42,8 @@ add_member 2
 add_member 3
 start_witness --tls-ca "$PKI/ca.pem" --tls-cert "$PKI/witness.pem" --tls-key "$PKI/witness.key"
 waitfor "the cluster is healthy over TLS" 60 healthy
-check "synodctl status -D reads the TLS files" '"$SYNODCTL" status -D "$(datadir 2)" >/dev/null'
-"$SYNODCTL" status --address "$(raft_addr 1)" >/dev/null 2>&1
+check "synod status -D reads the TLS files" '"$SYNOD" status -D "$(datadir 2)" >/dev/null'
+"$SYNOD" status --address "$(raft_addr 1)" >/dev/null 2>&1
 expect_eq "a plaintext client is refused" "$?" 3
 
 say "pg1 crashes"

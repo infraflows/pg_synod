@@ -191,10 +191,10 @@ pub enum Action {
     Fence,
     /// Shut down the postmaster. Safe boot makes it come back as a standby.
     ShutdownForDemotion,
-    /// Write the needs_rewind marker and shut down the postmaster; `synodctl preflight` then runs
+    /// Write the needs_rewind marker and shut down the postmaster; `synod preflight` then runs
     /// pg_rewind.
     RequestRewind { source_conninfo: String },
-    /// Write the needs_reclone marker and shut down the postmaster; `synodctl preflight` then
+    /// Write the needs_reclone marker and shut down the postmaster; `synod preflight` then
     /// copies the data directory afresh from the source, keeping this node's identity.
     RequestReclone { source_conninfo: String },
     /// Propose a command to the Raft leader.

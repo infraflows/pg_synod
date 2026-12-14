@@ -183,7 +183,7 @@ pub fn register() {
     GucRegistry::define_string_guc(
         c"synod.auth_secret_file",
         c"File with the cluster secret that every group communication call must prove.",
-        c"One secret of at least 16 bytes per line, the same on every member and for synodctl; calls are signed with the first and accepted with any, so a secret can be rotated by reloading. The file must not be readable by others (at most 0640). Relative paths are taken from the data directory.",
+        c"One secret of at least 16 bytes per line, the same on every member and for synod; calls are signed with the first and accepted with any, so a secret can be rotated by reloading. The file must not be readable by others (at most 0640). Relative paths are taken from the data directory.",
         &AUTH_SECRET_FILE,
         GucContext::Sighup,
         GucFlags::default(),
@@ -298,7 +298,7 @@ pub fn register() {
     GucRegistry::define_bool_guc(
         c"synod.auto_reclone",
         c"Copies a standby's data directory afresh when it cannot stream from the primary.",
-        c"After synod.reclone_after without streaming while the cluster has a settled primary (typically the WAL it needs is gone), the standby shuts down and synodctl preflight copies the data from the primary, keeping this node's configuration and identity. synodctl preflight also falls back to this when pg_rewind fails.",
+        c"After synod.reclone_after without streaming while the cluster has a settled primary (typically the WAL it needs is gone), the standby shuts down and synod preflight copies the data from the primary, keeping this node's configuration and identity. synod preflight also falls back to this when pg_rewind fails.",
         &AUTO_RECLONE,
         GucContext::Sighup,
         GucFlags::default(),

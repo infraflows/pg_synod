@@ -4,7 +4,7 @@
 //!   later start a standby start (safe boot): a former primary must not accept writes again
 //!   until the cluster elects it.
 //! - `pg_synod/needs_rewind`: written before shutting down a node whose WAL diverged from the
-//!   primary; holds the conninfo of the rewind source. `synodctl preflight` acts on it.
+//!   primary; holds the conninfo of the rewind source. `synod preflight` acts on it.
 //! - `pg_synod/needs_reclone`: written before shutting down a standby that could not stream
 //!   for too long; holds the conninfo to copy the data directory from afresh.
 //! - `pg_wal/<timeline>.history`: read to learn the chain of timelines leading to this one.

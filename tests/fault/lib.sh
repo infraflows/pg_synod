@@ -13,8 +13,8 @@
 # prints the members' recent logs and exits non-zero, keeping the work directory.
 #
 # Environment:
-#   FAULT_ROOT  PostgreSQL with pg_synod installed (FAULT_ROOT/pg) and synodctl
-#               (FAULT_ROOT/bin/synodctl), as `make fault` prepares them
+#   FAULT_ROOT  PostgreSQL with pg_synod installed (FAULT_ROOT/pg) and synod
+#               (FAULT_ROOT/bin/synod), as `make fault` prepares them
 #   FAULT_USER  user PostgreSQL runs as (default nobody)
 #   FAULT_KEEP  keep the work directory even when the test passes
 
@@ -24,7 +24,7 @@ FAULT_ROOT=${FAULT_ROOT:-/opt/synod-fault}
 BIN=$FAULT_ROOT/pg/bin
 # The copy's binaries carry the original install's library path, which FAULT_USER cannot read.
 export LD_LIBRARY_PATH=$FAULT_ROOT/pg/lib
-SYNODCTL=$FAULT_ROOT/bin/synodctl
+SYNOD=$FAULT_ROOT/bin/synod
 FAULT_USER=${FAULT_USER:-nobody}
 TEST_NAME=$(basename "$0" .sh)
 NET=10.231.0
@@ -37,8 +37,8 @@ CHILD_PIDS=""
 NODES=""
 
 [ "$(id -u)" = 0 ] || { echo "the fault tests need root (network namespaces)" >&2; exit 2; }
-[ -x "$SYNODCTL" ] && [ -x "$BIN/postgres" ] ||
-    { echo "no PostgreSQL or synodctl under $FAULT_ROOT; run make fault" >&2; exit 2; }
+[ -x "$SYNOD" ] && [ -x "$BIN/postgres" ] ||
+    { echo "no PostgreSQL or synod under $FAULT_ROOT; run make fault" >&2; exit 2; }
 
 RUN_UID=$(id -u "$FAULT_USER")
 RUN_GID=$(id -g "$FAULT_USER")
@@ -252,7 +252,7 @@ stop_pg() { as_pg "$1" "$BIN/pg_ctl" -D "$(datadir "$1")" -m "${2:-fast}" -w -t 
 is_running() { as_pg "$1" "$BIN/pg_ctl" -D "$(datadir "$1")" status >/dev/null 2>&1; }
 
 preflight() {
-    as_pg "$1" "$SYNODCTL" preflight -D "$(datadir "$1")" --pg-rewind "$BIN/pg_rewind" \
+    as_pg "$1" "$SYNOD" preflight -D "$(datadir "$1")" --pg-rewind "$BIN/pg_rewind" \
         --pg-basebackup "$BIN/pg_basebackup"
 }
 
@@ -286,7 +286,7 @@ init_primary() {
 add_member() {
     local n=$1
     install -d -o "$RUN_UID" -g "$RUN_GID" -m 700 "$(datadir "$n")"
-    as_pg "$n" "$SYNODCTL" clone -D "$(datadir "$n")" --target "$(raft_addr 1)" $CTL_ARGS \
+    as_pg "$n" "$SYNOD" clone -D "$(datadir "$n")" --target "$(raft_addr 1)" $CTL_ARGS \
         --node-id "$n" --node-name "pg$n" --local-address "$(raft_addr "$n")" \
         --replication-conninfo "host=$(ip_of "$n") port=5432 user=postgres" \
         --set "listen_addresses=$(ip_of "$n")" --set "unix_socket_directories=$WORK/sock$n" \
@@ -297,7 +297,7 @@ add_member() {
 }
 
 start_witness() {
-    in_ns 9 "$SYNODCTL" witness --node-id 9 --node-name witness --listen "$(raft_addr 9)" \
+    in_ns 9 "$SYNOD" witness --node-id 9 --node-name witness --listen "$(raft_addr 9)" \
         --data-dir "$WORK/w" --seed "$(raft_addr 1)" $CTL_ARGS >"$WORK/witness.log" 2>&1 &
     CHILD_PIDS="$CHILD_PIDS $!"
 }
@@ -337,7 +337,7 @@ status_json() {
     local h rc
     for h in $MEMBERS 9; do
         # shellcheck disable=SC2086
-        in_ns c "$SYNODCTL" status --address "$(raft_addr "$h")" $CTL_ARGS --json >"$WORK/status.json" 2>/dev/null
+        in_ns c "$SYNOD" status --address "$(raft_addr "$h")" $CTL_ARGS --json >"$WORK/status.json" 2>/dev/null
         rc=$?
         # Exit code 1 still prints the status of a degraded cluster.
         if [ "$rc" -le 1 ] && [ -s "$WORK/status.json" ]; then
@@ -378,7 +378,7 @@ healthy() {
     local h
     for h in $MEMBERS 9; do
         # shellcheck disable=SC2086
-        in_ns c "$SYNODCTL" status --address "$(raft_addr "$h")" $CTL_ARGS >/dev/null 2>&1 && return 0
+        in_ns c "$SYNOD" status --address "$(raft_addr "$h")" $CTL_ARGS >/dev/null 2>&1 && return 0
     done
     return 1
 }

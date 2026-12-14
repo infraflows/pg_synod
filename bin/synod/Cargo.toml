@@ -1,5 +1,5 @@
 [package]
-name = "synodctl"
+name = "synod"
 description = "pg_synod command-line tool: preflight / clone / status / witness"
 version.workspace = true
 edition.workspace = true
@@ -7,7 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "synodctl"
+name = "synod"
 path = "src/main.rs"
 
 [dependencies]

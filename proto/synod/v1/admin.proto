@@ -6,7 +6,7 @@ import "synod/v1/types.proto";
 
 // synod.v1 administration API.
 //
-// Any node accepts these requests; both the synod.* SQL functions and synodctl call it.
+// Any node accepts these requests; both the synod.* SQL functions and synod call it.
 // Writes are forwarded to the Raft leader and return once committed as Raft commands.
 service AdminService {
   // Initializes a new cluster with the receiving node as its only member and primary.

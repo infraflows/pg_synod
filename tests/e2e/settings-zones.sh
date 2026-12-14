@@ -36,5 +36,5 @@ waitfor "pg2 is the primary" 60 '[ "$(primary_name)" = pg2 ]'
 waitfor "the primary fails back to dc1" 90 'p=$(primary_name); [ "$p" = pg1 ] || [ "$p" = pg3 ]'
 waitfor "the cluster is healthy" 90 healthy
 expect_eq "conninfo tries the client's zone first" \
-    "$("$SYNODCTL" conninfo --address "$(raft_addr 1)" --target any --zone dc2 | sed 's/.*port=\([0-9]*\),.*/\1/')" "$(pg_port 2)"
+    "$("$SYNOD" conninfo --address "$(raft_addr 1)" --target any --zone dc2 | sed 's/.*port=\([0-9]*\),.*/\1/')" "$(pg_port 2)"
 passed

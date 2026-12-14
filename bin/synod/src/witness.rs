@@ -1,4 +1,4 @@
-//! `synodctl witness`: a vote-only Raft member that runs no PostgreSQL.
+//! `synod witness`: a vote-only Raft member that runs no PostgreSQL.
 //!
 //! A witness gives an even number of data members, e.g. two data centers with one node each,
 //! the odd vote that keeps a majority when one of them fails. It holds the Raft log, votes,

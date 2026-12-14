@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The cluster secret: members and the witness prove it on every call, a copy made by
-# synodctl clone brings it along, clients without it are refused, an unprotected witness off
+# synod clone brings it along, clients without it are refused, an unprotected witness off
 # loopback refuses to start, and the secret rotates by reloading while the cluster fails over.
 source "$(dirname "$0")/lib.sh"
 
@@ -32,14 +32,14 @@ add_member 2
 add_member 3
 start_witness --auth-secret-file "$WORK/witness.secret"
 waitfor "the cluster is healthy with the secret" 60 healthy
-check "synodctl status -D reads the secret file" '"$SYNODCTL" status -D "$(datadir 2)" >/dev/null'
-"$SYNODCTL" status --address "$(raft_addr 1)" >/dev/null 2>&1
+check "synod status -D reads the secret file" '"$SYNOD" status -D "$(datadir 2)" >/dev/null'
+"$SYNOD" status --address "$(raft_addr 1)" >/dev/null 2>&1
 expect_eq "a client without the secret is refused" "$?" 3
 write_secret "$WORK/other.secret" "someone-else-0123456789"
-"$SYNODCTL" status --address "$(raft_addr 1)" --auth-secret-file "$WORK/other.secret" >/dev/null 2>&1
+"$SYNOD" status --address "$(raft_addr 1)" --auth-secret-file "$WORK/other.secret" >/dev/null 2>&1
 expect_eq "a client with another secret is refused" "$?" 3
 
-"$SYNODCTL" witness --node-id 8 --node-name w8 --listen "0.0.0.0:$(raft_port 8)" \
+"$SYNOD" witness --node-id 8 --node-name w8 --listen "0.0.0.0:$(raft_port 8)" \
     --data-dir "$WORK/w8" --seed "$(raft_addr 1)" >"$WORK/w8.log" 2>&1 &
 W8=$!
 sleep 3
@@ -63,7 +63,7 @@ for n in 1 2 3; do q "$n" "SELECT pg_reload_conf()" >/dev/null; done
 kill -HUP "$WITNESS_PID"
 write_secret "$WORK/old.secret" "$KEY1"
 waitfor "the old key is refused" 10 \
-    '! "$SYNODCTL" status --address "$(raft_addr 1)" --auth-secret-file "$WORK/old.secret" >/dev/null 2>&1'
+    '! "$SYNOD" status --address "$(raft_addr 1)" --auth-secret-file "$WORK/old.secret" >/dev/null 2>&1'
 check "the witness reloaded its secret" 'grep -q "reloaded the cluster secret" "$WORK/witness.log"'
 waitfor "the cluster is healthy with the new key" 30 healthy
 

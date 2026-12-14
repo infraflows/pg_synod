@@ -112,7 +112,7 @@ async fn members_talk_over_mutual_tls_and_refuse_strangers() {
     .expect("write forwarded from pg2 is applied on pg1");
 
     let addr = n1.local_addr().to_string();
-    let admin = Transport::mutual_tls(ca.issue("synodctl"));
+    let admin = Transport::mutual_tls(ca.issue("synod"));
     let reply = get_status(admin.endpoint(&addr))
         .await
         .expect("a cluster certificate is accepted");

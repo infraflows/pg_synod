@@ -16,7 +16,7 @@ pub enum Role {
     /// Asynchronous read replica that holds data: no vote, not in the sync list, normally never
     /// elected.
     Learner,
-    /// Vote-only Raft member that runs no PostgreSQL (`synodctl witness`).
+    /// Vote-only Raft member that runs no PostgreSQL (`synod witness`).
     Witness,
 }
 

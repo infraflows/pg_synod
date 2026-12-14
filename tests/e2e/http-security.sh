@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The HTTP endpoints over HTTPS and limited to some client addresses, on members and on the
-# witness; and synodctl clone --target copying from the primary although the target member
+# witness; and synod clone --target copying from the primary although the target member
 # is a standby.
 source "$(dirname "$0")/lib.sh"
 
