@@ -381,6 +381,66 @@ async fn lost_primary_is_failed_over_and_new_primary_gets_the_lease() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switchover_waits_for_its_target_across_a_leader_change() {
+    let root = TempDir::new().unwrap();
+    let mut nodes = three_nodes(root.path(), Duration::from_secs(30)).await;
+    let term = state(&nodes[&1]).latest_term().next();
+    nodes[&1]
+        .propose(Command::BeginSwitchover {
+            term,
+            target: NodeId(2),
+        })
+        .await
+        .unwrap();
+
+    // The old primary, also the Raft leader, restarts as a standby and reports; then its Raft
+    // node goes away before the standbys report, so a new leader takes over that has not yet
+    // heard a heartbeat from anyone.
+    nodes[&1]
+        .propose(Command::ReportFrozen {
+            term,
+            node: NodeId(1),
+            position: pos(1, 100),
+        })
+        .await
+        .unwrap();
+    nodes.remove(&1).unwrap().shutdown().await.unwrap();
+    let mut leader = 0;
+    wait_until("a new leader", || {
+        leader = [2, 3]
+            .into_iter()
+            .find(|id| nodes[id].raft_status().role == consensus::RaftRole::Leader)
+            .unwrap_or(0);
+        leader != 0
+    })
+    .await;
+
+    // Past the election grace the new leader still waits: the target has not reported.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let t = state(&nodes[&leader]).transition.unwrap();
+    assert_eq!(t.phase, Phase::Collecting, "elected from partial reports");
+
+    for (id, lsn) in [(2, 100), (3, 100)] {
+        let report = Command::ReportFrozen {
+            term,
+            node: NodeId(id),
+            position: pos(1, lsn),
+        };
+        nodes[&leader].propose(report).await.unwrap();
+    }
+    wait_until("the target to win", || {
+        state(&nodes[&leader]).transition.is_some_and(
+            |t| matches!(t.phase, Phase::Promoting { winner, .. } if winner == NodeId(2)),
+        )
+    })
+    .await;
+
+    for (_, node) in nodes {
+        node.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stuck_promotion_is_superseded_by_a_new_term() {
     let root = TempDir::new().unwrap();
     let nodes = three_nodes(root.path(), Duration::from_millis(800)).await;

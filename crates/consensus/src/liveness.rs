@@ -13,7 +13,7 @@ use std::sync::Arc;
 use cluster::lease::{FailureDetector, LeaseConfig, Millis, PrimaryLease};
 use cluster::{
     AdminState, ClusterState, Command, Decision, NodeId as MemberId, Phase, Role, SyncMode, Term,
-    decide,
+    TransitionKind, decide,
 };
 use openraft::ServerState;
 use openraft::async_runtime::WatchReceiver;
@@ -234,6 +234,9 @@ pub(crate) async fn duty_loop(inner: Arc<Inner>) {
 /// stops being the leader, so a new leader always starts its timers from scratch.
 #[derive(Default)]
 struct Duties {
+    /// When this node became the leader. Heartbeats go to the leader only, so a new leader
+    /// has not heard from anyone yet.
+    leader_since: Option<Millis>,
     /// Failure detector for the current (term, primary).
     detector: Option<((Term, MemberId), FailureDetector)>,
     /// When the current (term, phase) was first seen.
@@ -261,6 +264,7 @@ impl Duties {
         let state = inner.state.borrow().clone();
         let now = inner.now_ms();
         let peers = inner.peer_statuses();
+        let leader_age = now.saturating_sub(*self.leader_since.get_or_insert(now));
         let command = match &state.transition {
             None => {
                 self.phase_since = None;
@@ -285,7 +289,7 @@ impl Duties {
                 };
                 let age = now.saturating_sub(since);
                 match t.phase {
-                    Phase::Collecting => elect(inner, &state, &peers, age),
+                    Phase::Collecting => elect(inner, &state, &peers, age, leader_age),
                     Phase::Draining | Phase::Promoting { .. } => {
                         let timeout = millis(inner.timing.transition_timeout);
                         (age >= timeout).then(|| Command::BeginFailover {
@@ -461,26 +465,44 @@ fn failback_target(
 }
 
 /// Proposes the election result once every live data member has reported, or once the grace
-/// period has passed.
+/// period has passed. A switchover waits up to the failover timeout for a live target.
+///
+/// `age` is how long the collecting phase has lasted, `leader_age` how long this node has
+/// been the leader.
 fn elect(
     inner: &Inner,
     state: &ClusterState,
     peers: &BTreeMap<NodeId, (Millis, pb::NodeStatus)>,
     age: Millis,
+    leader_age: Millis,
 ) -> Option<Command> {
     let t = state.transition.as_ref()?;
     let Decision::Elect { winner, expected } = decide(state) else {
         return None;
     };
-    let alive = |id: &MemberId| {
-        peers
-            .get(&id.0)
-            .is_some_and(|(seen, _)| *seen < inner.lease_config.failover_timeout_ms)
+    let timeout = inner.lease_config.failover_timeout_ms;
+    // A member is presumed alive until a new leader has gone a failover timeout without its
+    // heartbeat. A switchover often moves Raft leadership too (the old primary restarts), and
+    // electing before the members have found the new leader would pick from partial reports.
+    let alive = |id: MemberId| {
+        leader_age < timeout || peers.get(&id.0).is_some_and(|(seen, _)| *seen < timeout)
     };
-    let waiting = state.members.values().any(|m| {
-        m.role.has_data() && m.id != t.from && alive(&m.id) && !t.reports.contains_key(&m.id)
-    });
-    (!waiting || age >= millis(inner.timing.election_grace)).then_some(Command::Elect {
+    let pending = |id: MemberId| {
+        state.members.get(&id).is_some_and(|m| {
+            m.role.has_data() && m.id != t.from && alive(m.id) && !t.reports.contains_key(&m.id)
+        })
+    };
+    let waiting = state.members.keys().any(|id| pending(*id));
+    let target_pending = match t.kind {
+        TransitionKind::Switchover { target } => pending(target) && state.is_electable(target),
+        TransitionKind::Failover => false,
+    };
+    let ready = if target_pending {
+        age >= timeout
+    } else {
+        !waiting || age >= millis(inner.timing.election_grace)
+    };
+    ready.then_some(Command::Elect {
         term: t.term,
         winner,
         expected,
