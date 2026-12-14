@@ -68,6 +68,10 @@ pub extern "C-unwind" fn pg_synod_worker_main(_arg: pg_sys::Datum) {
 }
 
 /// The Raft node, the runtime it runs on and the controller loop that drives this server.
+/// The longest the Raft node may take to stop; redb commits every write durably, so stopping
+/// short of a clean close is safe.
+const NODE_STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
 struct RaftNode {
     runtime: tokio::runtime::Runtime,
     node: SynodNode,
@@ -121,9 +125,19 @@ impl RaftNode {
         })
     }
 
+    /// Stops the Raft node, within a bound: the server waits for this worker to exit before it
+    /// can shut down, so nothing here may wait for peers that cannot be reached.
     fn stop(self) {
-        if let Err(e) = self.runtime.block_on(self.node.shutdown()) {
-            warning!("pg_synod: Raft node shutdown: {e}");
+        let stopped = self.runtime.block_on(async {
+            tokio::time::timeout(NODE_STOP_TIMEOUT, self.node.shutdown()).await
+        });
+        match stopped {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warning!("pg_synod: Raft node shutdown: {e}"),
+            Err(_) => warning!(
+                "pg_synod: Raft node shutdown did not finish within {} s; exiting anyway",
+                NODE_STOP_TIMEOUT.as_secs()
+            ),
         }
         self.runtime.shutdown_timeout(Duration::from_secs(1));
     }

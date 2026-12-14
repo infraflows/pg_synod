@@ -157,3 +157,25 @@ fn tls_needs_all_three_files_or_none() {
     let missing = dir.path().join("missing.pem");
     assert!(Transport::from_files(Some(&file), Some(&file), Some(&missing)).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_does_not_wait_for_a_peer_that_went_silent() {
+    use tokio::io::AsyncWriteExt;
+    let root = TempDir::new().unwrap();
+    let node = start(1, root.path(), Transport::plaintext()).await;
+    // A peer cut off by a partition: its HTTP/2 connection is open, and it will never see the
+    // server's GOAWAY or close the connection.
+    let mut silent = tokio::net::TcpStream::connect(node.local_addr())
+        .await
+        .unwrap();
+    silent
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(10), node.shutdown())
+        .await
+        .expect("shutdown finishes despite the silent connection")
+        .unwrap();
+    drop(silent);
+}

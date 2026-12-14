@@ -234,6 +234,9 @@ pub struct SynodNode {
     storage: store::ClosedSignal,
 }
 
+/// How long shutdown lets open connections end before closing them.
+const SERVER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How long shutdown waits for background tasks to release the storage.
 const STORAGE_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -456,7 +459,15 @@ impl SynodNode {
             let _ = stop.send(());
         }
         if let Some(server) = self.server.take() {
-            let _ = server.await;
+            // A graceful stop waits for every connection to end, and a peer cut off by a
+            // partition never ends its own: it does not even see the server's GOAWAY.
+            let abort = server.abort_handle();
+            if tokio::time::timeout(SERVER_STOP_TIMEOUT, server)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
         }
         self.inner.raft.shutdown().await.map_err(Error::raft)?;
 
