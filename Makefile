@@ -1,4 +1,4 @@
-.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check pg-check matrix e2e check
+.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check pg-check matrix e2e fault check
 
 # PostgreSQL major version used by the pg_synod targets; must be initialized with
 # `cargo pgrx init`. Supported: pg15 pg16 pg17 pg18.
@@ -60,6 +60,19 @@ e2e:
 	cargo build -p synodctl
 	cd crates/pg_synod && cargo pgrx install --pg-config $(PG_CONFIG)
 	PG_CONFIG=$(PG_CONFIG) tests/e2e/run.sh $(E2E)
+
+# Fault injection tests on $(PG) (Linux, as root): all of them, or FAULT="partition-primary".
+# PostgreSQL with pg_synod, and synodctl, are copied to FAULT_ROOT, which the user the
+# servers run as (FAULT_USER, default nobody) can read.
+FAULT ?=
+FAULT_ROOT ?= /opt/synod-fault
+fault:
+	cargo build -p synodctl
+	mkdir -p $(FAULT_ROOT)/pg $(FAULT_ROOT)/bin
+	rsync -a --delete "$$(dirname "$$(dirname "$(PG_CONFIG)")")/" $(FAULT_ROOT)/pg/
+	cd crates/pg_synod && cargo pgrx install --pg-config $(FAULT_ROOT)/pg/bin/pg_config
+	install -m 755 target/debug/synodctl $(FAULT_ROOT)/bin/synodctl
+	FAULT_ROOT=$(FAULT_ROOT) tests/fault/run.sh $(FAULT)
 
 # Full local gate.
 check: proto-lint lint test pgtest extension-check

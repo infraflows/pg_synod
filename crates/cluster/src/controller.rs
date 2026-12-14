@@ -427,11 +427,6 @@ impl Controller {
         // the promoted winner would look diverged; decide only once the epoch is settled.
         let diverged =
             obs.diverged || (state.transition.is_none() && state.is_diverged(obs.position));
-        if diverged {
-            return vec![Action::RequestRewind {
-                source_conninfo: primary.pg_conninfo.clone(),
-            }];
-        }
         // Only a standby that can be elected needs the logical slots.
         let sync_slots = self.failover_slots.as_deref().filter(|_| is_candidate(me));
         let desired = ManagedConf {
@@ -444,6 +439,18 @@ impl Controller {
             ..self.base_conf(state, obs)
         };
         let mut actions = Vec::new();
+        if diverged {
+            // The rewound copy can need the primary's WAL to become consistent, and this worker
+            // only runs again once it is: point the server at the primary before it goes down.
+            // The diverged server itself cannot follow that history, so nothing streams yet.
+            if !conf_applied(obs, &desired) {
+                actions.push(Action::WriteManagedConf(desired));
+            }
+            actions.push(Action::RequestRewind {
+                source_conninfo: primary.pg_conninfo.clone(),
+            });
+            return actions;
+        }
         if !conf_applied(obs, &desired) {
             actions.push(Action::WriteManagedConf(desired));
         } else if self.stuck(state, obs) {
@@ -858,6 +865,16 @@ mod tests {
             ..standby_obs(10)
         };
         let actions = Controller::new(NodeId(3)).plan(&s, &obs);
+        // It follows the primary first: the rewound copy may need its WAL to become consistent
+        // before the worker runs again.
+        let [Action::WriteManagedConf(conf), Action::RequestRewind { .. }] = actions.as_slice()
+        else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(conf, &follow_pg1("pg3"));
+        // Already following: only the rewind.
+        let obs = with_conf(obs, Some(follow_pg1("pg3")));
+        let actions = Controller::new(NodeId(3)).plan(&s, &obs);
         assert!(matches!(actions.as_slice(), [Action::RequestRewind { .. }]));
     }
 
@@ -891,10 +908,12 @@ mod tests {
             position: at(1, 120),
             ..standby_obs(120)
         };
-        assert!(!matches!(
-            Controller::new(NodeId(1)).plan(&s, &old_primary).as_slice(),
-            [Action::RequestRewind { .. }]
-        ));
+        assert!(
+            !Controller::new(NodeId(1))
+                .plan(&s, &old_primary)
+                .iter()
+                .any(|a| matches!(a, Action::RequestRewind { .. }))
+        );
 
         s.apply(Command::Promoted {
             term: Term(2),
@@ -905,7 +924,10 @@ mod tests {
         .unwrap();
         let actions = Controller::new(NodeId(1)).plan(&s, &old_primary);
         assert!(
-            matches!(actions.as_slice(), [Action::RequestRewind { .. }]),
+            matches!(
+                actions.as_slice(),
+                [Action::WriteManagedConf(_), Action::RequestRewind { .. }]
+            ),
             "{actions:?}"
         );
         let caught_up = LocalObservation {

@@ -169,6 +169,10 @@ impl NodeConfig {
             election_timeout_min: 1_000,
             election_timeout_max: 2_000,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
+            // A member cut off from the others must not raise its term with every election it
+            // cannot win: back in touch, that term would depose a healthy leader, and the
+            // primary's lease could lapse during the new election and force a failover.
+            enable_pre_vote: Some(true),
             ..Config::default()
         }
     }

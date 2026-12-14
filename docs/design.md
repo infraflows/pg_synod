@@ -464,6 +464,29 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 
 编写这些测试时发现并修复了一个选举问题：switchover 时旧主重启，Raft leader 往往也随之换人；心跳只发给 leader，新 leader 还没收到任何心跳，会把尚未上报的成员都当成失联，只凭旧主的上报就选举，结果在平局中选回旧主。现在新 leader 上任后的一个 `failover_timeout` 内，没听到心跳的成员按存活处理；switchover 的目标存活且可当选时，最多等一个 `failover_timeout` 让它上报，而不是只等 1 s 的选举宽限期。
 
+**故障注入测试。** `tests/fault` 在 Linux 上以 root 运行（`make fault PG=pg18`，`FAULT="partition-primary"` 只跑指定的），在网络、时钟、进程和磁盘层面制造进程崩溃之外的故障：
+
+- 拓扑：3 个成员、witness 和客户端各在一个网络命名空间里，经一个专用 hub 命名空间里的网桥互联，地址为 `10.231.0.N`。所有规则都在这些命名空间内部，不改宿主机的防火墙、路由和网卡。PostgreSQL 以 `FAULT_USER`（默认 nobody）运行，`make fault` 先把 PG（装好 pg_synod）和 synodctl 拷贝到 `FAULT_ROOT`（默认 `/opt/synod-fault`）。
+- 故障：iptables 双向或单向切断两个节点之间的链路，或者把一个节点与其他成员全部隔开（客户端仍能连到它，就像少数派一侧的应用）；tc netem 制造丢包和延迟；SIGSTOP/SIGCONT 冻结整个 PG 服务器，PostgreSQL 的每个子进程都自成进程组，所以要逐个发信号；libfaketime 让一个成员的时钟变慢，或者只让墙上时钟跳变；把 `pg_wal` 放在一个 loop 挂载的小文件系统上并写满。
+- 校验：写入程序经多主机连接串（`target_session_attrs=read-write`）不断插入递增的 id，每个事务单独提交，提交返回成功的记为已确认，失败或超时的记为结果未知。故障全部恢复、集群健康后检查：已确认的 id 全在主库上，没有从未写入过的 id，每个成员的行数与 id 之和都与主库一致。
+
+| 场景 | 结果 |
+|---|---|
+| `partition-primary.sh` | 主库与其他成员隔开后约 14 s 选出新主库，旧主库在此之前已停止写入；恢复后旧主库 rewind 并重新入组 |
+| `partition-standby.sh` | 一个同步备库被隔开，另一个备库凑足法定数，写入不停，不切换；恢复后追上，Raft leader 不变 |
+| `asymmetric.sh` | 非传递分区：主库和一个备库互相不通，但都能连到其他成员；主库不来回切换，写入持续 |
+| `lossy.sh` | 所有链路丢包 10%、延迟 30 ms ± 10 ms 持续一分钟：写入变慢但不中断 |
+| `pause-primary.sh` | 冻结主库超过故障转移超时：约 11 s 选出新主库；旧主库醒来时租约已过期，立即隔离自己并重新入组 |
+| `clock-slow-primary.sh` | 主库时钟慢 10%（在租约允许的漂移内）：隔开后，它比新主库 promote 早约 5 s 停止写入，不会出现两个主库 |
+| `clock-very-slow-primary.sh` | 主库时钟只有 0.3 倍速，远超允许的漂移：它在新主库 promote 后又以主库身份维持了约 1.5 s。这在设计的保证范围之外，测试只报告时长；即便如此已确认的写入也不丢，因为提交需要同步备库确认，而同步备库已经跟随新主库 |
+| `clock-jump.sh` | 备库的墙上时钟跳快 10 分钟：它的集群密钥证明超出 2 分钟的允许偏差，4 s 内掉出组通信，主库照常写入；时钟恢复后自动回来，Raft leader 和主库都不变 |
+| `disk-full.sh` | 主库的 WAL 文件系统写满后崩溃，约 3 s 由备库接任；释放空间后旧主库以备库身份回来 |
+| `nemesis.sh` | 随机故障长跑（`FAULT_DURATION` 默认 300 s，`FAULT_SEED` 复现）：隔离、切断链路、丢包、冻结、崩溃轮流出现，每次 5 到 20 s，之间恢复 5 到 15 s。一次运行 14 轮故障、20312 条已确认写入，没有丢失，所有成员一致 |
+
+故障测试发现并修复了 rewind 后卡死的问题：旧主库在持续写入时被 rewind，复制过来的 WAL 不够让它达到一致状态，必须从新主库接收 WAL；但它的 managed.conf 还是当主库时的（没有 `primary_conninfo`），而 pg_synod worker 要等到一致状态才启动，于是节点永远停在“等待 WAL”。现在控制器在请求 rewind、关机之前先把跟随新主库的配置写好（preflight 保留 `pg_synod/` 目录），rewind 后服务器能直接流复制到一致状态，worker 随后接管。e2e 没有遇到，是因为那里 rewind 时没有持续写入。
+
+还发现一个可用性问题：被隔开的成员一直选举失败，Raft 任期越涨越高（实测从 1 涨到 13），恢复连通后它凭更高的任期把健康的 leader 拉下台；新一轮选举期间主库的租约没能续上，主库隔离自己，引发了一次不必要的故障转移。现在 Raft 开启了 pre-vote（openraft 的 `enable_pre_vote`，网络层早已实现 `PreVote` RPC）：成员先询问其他成员是否会投票给它，确认能赢才增加任期，所以被隔开的成员回来时不会扰动集群。
+
 **CI 与版本矩阵。** `.github/workflows/ci.yml` 有两个 job：`rust`（buf lint、rustfmt、workspace 的 clippy 和测试）和 `postgres`（PG15 到 18 各一个，执行 `make pg-check` 和 `make e2e`）。pgrx 编译的 PG 用 actions/cache 缓存。仓库目前还没有远程，工作流还没有在 GitHub 上实际运行过，本机也没有 Docker，所以 Linux 上的构建尚未验证；这四个版本的矩阵已在 macOS 上本地跑通（`make matrix`）。
 
 版本相关的功能也在真实集群上分别验证过：PG17 上逻辑槽故障转移的完整流程（同步、持久化、故障转移后保留、旧主库重新入组后清理残留槽并重新同步）与 PG18 一致；PG16 上开启 `synod.failover_slots` 只给出警告，不写入它不认识的设置，故障转移和 rewind 后重新入组正常。
@@ -568,6 +591,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单 |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试 |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

@@ -23,6 +23,7 @@ make pgtest  # 只跑 pg_synod 的 pg_test，默认 PG18，可用 PG=pg15 指定
 make matrix  # 在 PG15、16、17、18 上依次跑 clippy、pg_test 和 extension-check
 make e2e PG=pg17                 # 在真实集群上跑 tests/e2e 下的全部端到端测试
 make e2e PG=pg18 E2E="failover tls"  # 只跑指定的几个
+make fault PG=pg18               # 故障注入测试：网络分区、丢包、冻结、时钟漂移、磁盘写满（Linux，root）
 make proto   # 修改 proto/ 后重新生成 crates/protocol
 make schema-freeze    # 升版本或改扩展 SQL 后冻结当前版本的 SQL
 make extension-check  # 扩展 SQL 与冻结副本一致，旧版本经升级脚本得到与全新安装相同的结果
