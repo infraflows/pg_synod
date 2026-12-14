@@ -219,7 +219,7 @@ bin/
 
 **自动重新入组。** 旧主库重启后由安全启动转为备库，WAL 分叉时自动 rewind，这些前面已经说明。剩下两种情况原来需要人工重新 clone，现在也自动完成：
 
-- 备库无法流复制：需要的 WAL 已被主库回收（promote 后补建槽之前，或槽因 `max_slot_wal_keep_size` 失效）。主库的控制器会删除失效的槽并重新创建。备库的控制器在复制配置已生效、没有进行中的主库更替、wal_receiver 连续停止超过 `synod.reclone_after`（默认 5 min）时，写入 `pg_synod/needs_reclone`（内容为主库 conninfo）并关机。主库真的宕机时会先发生故障转移，更替期间不计时。这样的备库落后于主库，它的数据主库都有，丢弃是安全的。
+- 备库无法流复制：需要的 WAL 已被主库回收（promote 后补建槽之前，或槽因 `max_slot_wal_keep_size` 失效）。主库的控制器会删除失效的槽并重新创建。备库的控制器在复制配置已生效、没有进行中的主库更替、wal_receiver 连续停止超过 `synod.reclone_after`（默认 5 min）时（主库拒绝它所要的 WAL 时，wal_receiver 每隔几秒会短暂地进入流复制状态再失败；只有连续两个周期都在流复制才算恢复，否则这种备库永远不会被判定为卡住），写入 `pg_synod/needs_reclone`（内容为主库 conninfo）并关机。主库真的宕机时会先发生故障转移，更替期间不计时。这样的备库落后于主库，它的数据主库都有，丢弃是安全的。
 - pg_rewind 失败（例如源库缺少所需的 WAL）。
 
 preflight 用 pg_basebackup 把主库数据复制到数据目录内部的 `pg_synod/reclone/`（保证与数据目录在同一文件系统），复制完整之前不动原数据，失败就丢弃半成品，下次再试。复制完成后逐项替换：PG 的数据（`base`、`global`、`pg_*` 目录、`PG_VERSION`、`backup_label` 等）用新的；本节点自己的文件保留，包括配置文件、`pg_synod/`（Raft 身份）、证书、日志目录，以及其他不属于数据布局的文件。被替换的旧数据先移到 `pg_synod/replaced/`，完成后删除。每一步都是一次 rename，中断后重跑会从停下的地方继续。不支持数据目录之外的表空间。`synod.auto_reclone = off` 关闭这两种自动处理。

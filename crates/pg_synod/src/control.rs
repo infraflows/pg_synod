@@ -42,6 +42,8 @@ pub struct ControlLoop {
     flow: cluster::flow::FlowControl,
     /// When the wal_receiver was last seen streaming, or this node not in recovery.
     streamed_at: Instant,
+    /// Whether the wal_receiver streamed at the previous cycle.
+    was_streaming: bool,
     /// When this node last looked for leftover slots as a standby.
     slot_sweep_at: Instant,
     /// The replay position last seen and since when it has not moved.
@@ -69,6 +71,7 @@ impl ControlLoop {
             last_problem: None,
             flow: cluster::flow::FlowControl::default(),
             streamed_at: Instant::now(),
+            was_streaming: false,
             slot_sweep_at: Instant::now(),
             replay_seen: (cluster::Lsn(0), Instant::now()),
             setting_checks: BTreeMap::new(),
@@ -153,9 +156,13 @@ impl ControlLoop {
         self.note_membership(&state);
         self.check_sql_version(!obs.in_recovery);
         self.report_role(&state, obs, node.lease_valid());
-        if obs.wal_receiver_streaming || !obs.in_recovery {
+        // A wal_receiver that the primary turns away (the WAL it asks for is gone) streams
+        // for an instant every few seconds: only two cycles in a row count as streaming, or
+        // such a standby would never be found stuck.
+        if (obs.wal_receiver_streaming && self.was_streaming) || !obs.in_recovery {
             self.streamed_at = Instant::now();
         }
+        self.was_streaming = obs.wal_receiver_streaming;
         if self.replay_seen.0 != obs.replay_lsn {
             self.replay_seen = (obs.replay_lsn, Instant::now());
         }
