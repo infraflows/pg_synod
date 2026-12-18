@@ -12,7 +12,7 @@ PostgreSQL 内置高可用集群扩展，用 Rust 实现。目标与 MySQL Group
 - 归档：故障转移不让 WAL 归档断档（备库保留未归档的 WAL，新主库补归档），备库可从归档追赶；归档停滞有指标和状态告警；`synod restore` 从备份做时间点恢复，成为新集群
 - 安全：成员间双向 TLS，集群密钥认证每个组通信调用（可在线轮换），无保护的端口不在回环地址上时拒绝启动，HTTP 端点可选 HTTPS 和来源白名单；备库读一致性（BEFORE、读己之写）；PG17+ 逻辑复制槽故障转移；按同步备库回放延迟流控
 
-设计见 [docs/design.md](docs/design.md)。
+从零搭一个集群见 [docs/getting-started.md](docs/getting-started.md)：安装、配置、systemd、引导、加成员，以及故障转移演练。设计见 [docs/design.md](docs/design.md)。
 
 ## 开发
 
