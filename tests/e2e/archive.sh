@@ -22,7 +22,9 @@ EOF
 chmod +x "$WORK/archive.sh"
 
 # Small WAL limits, so that a restartpoint on a standby removes what nothing keeps.
-init_primary 1 "archive_mode = on" "max_wal_size = '32MB'" "min_wal_size = '32MB'"
+# A short stall timeout, so that a stalled archiver shows within the test.
+init_primary 1 "archive_mode = on" "max_wal_size = '32MB'" "min_wal_size = '32MB'" \
+    "synod.archive_stall_timeout = '3s'"
 q 1 "SELECT synod.set_setting('archive_command', '$WORK/archive.sh %p %f')" >/dev/null
 q 1 "SELECT synod.set_setting('restore_command', 'cp $ARCHIVE/%f %p')" >/dev/null
 waitfor "pg1 archives" 20 '[ "$(q 1 "SHOW archive_command")" = "$WORK/archive.sh %p %f" ]'
@@ -61,6 +63,14 @@ for n in 2 3; do
     q "$n" "CHECKPOINT" >/dev/null
 done
 check "pg1 could not archive" '[ "$(unarchived 1)" -ge 6 ]'
+metric() { curl -s "http://127.0.0.1:$(http_port "$1")/metrics" | sed -n "s/^$2 //p"; }
+# The metrics follow the control loop, a round behind pg_wal.
+waitfor "pg1's metrics count the waiting segments" 10 '[ "$(metric 1 synod_archive_waiting_segments)" -ge 6 ]'
+waitfor "pg2's metrics show the WAL its slot keeps" 10 \
+    '[ "$(metric 2 synod_archive_slot_retained_bytes | cut -d. -f1)" -ge $((5 * 16 * 1024 * 1024)) ]'
+waitfor "synod status reports the stalled archiver" 30 \
+    '"$SYNOD" status --address "$(raft_addr 2)" | grep -q "archiving on pg1 has made no progress"'
+check "the cluster counts as degraded" '! "$SYNOD" status --address "$(raft_addr 2)" >/dev/null'
 
 say "pg1 crashes"
 hold 1

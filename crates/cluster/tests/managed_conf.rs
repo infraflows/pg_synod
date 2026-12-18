@@ -31,6 +31,7 @@ fn state() -> ClusterState {
         member: member(1),
         timeline: TimelineId(1),
         upstream: None,
+        settings: Default::default(),
     });
     apply(Command::AddMember(member(2)));
     apply(Command::AddMember(member(3)));

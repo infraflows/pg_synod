@@ -137,9 +137,10 @@ pub fn rearchive(
     Ok(outcome)
 }
 
-/// The start of the oldest WAL segment the archiver has yet to archive, if any.
-pub fn oldest_unarchived(data_dir: &Path, segment_size: u64) -> io::Result<Option<Lsn>> {
+/// WAL segments the archiver has yet to archive: the start of the oldest one, and how many.
+pub fn archive_backlog(data_dir: &Path, segment_size: u64) -> io::Result<(Option<Lsn>, u32)> {
     let mut oldest: Option<u64> = None;
+    let mut waiting = 0u32;
     for entry in fs::read_dir(data_dir.join(ARCHIVE_STATUS))? {
         let name = entry?.file_name();
         let Some(segno) = name
@@ -149,9 +150,10 @@ pub fn oldest_unarchived(data_dir: &Path, segment_size: u64) -> io::Result<Optio
         else {
             continue;
         };
+        waiting = waiting.saturating_add(1);
         oldest = Some(oldest.map_or(segno, |o| o.min(segno)));
     }
-    Ok(oldest.map(|segno| Lsn(segno * segment_size)))
+    Ok((oldest.map(|segno| Lsn(segno * segment_size)), waiting))
 }
 
 /// A WAL segment's file name, as PostgreSQL's `XLogFileName`.

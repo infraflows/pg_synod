@@ -52,6 +52,22 @@ pub struct NodeStatus {
     /// (pg_settings.pending_restart).
     #[prost(string, repeated, tag="5")]
     pub pending_restart: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// A server that archives: WAL segments waiting for the archiver.
+    #[prost(uint32, tag="6")]
+    pub archive_waiting: u32,
+    /// How long the oldest waiting segment has waited without the archiver moving on, in
+    /// milliseconds; 0 when nothing waits.
+    #[prost(uint64, tag="7")]
+    pub archive_stalled_ms: u64,
+    /// Whether that is longer than the node's synod.archive_stall_timeout.
+    #[prost(bool, tag="8")]
+    pub archive_stalled: bool,
+    /// pg_stat_archiver.failed_count: failed archive_command runs since the statistics were reset.
+    #[prost(uint64, tag="9")]
+    pub archive_failed_count: u64,
+    /// Bytes of WAL the synod_archive slot keeps on this node; 0 without the slot.
+    #[prost(uint64, tag="10")]
+    pub archive_slot_retained_bytes: u64,
 }
 // Shared synod.v1 types. Each one mirrors the type of the same name in crates/cluster.
 
@@ -191,7 +207,7 @@ impl TransitionPhase {
         }
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BootstrapRequest {
     #[prost(string, tag="1")]
     pub cluster_id: ::prost::alloc::string::String,
@@ -204,6 +220,9 @@ pub struct BootstrapRequest {
     pub timeline: u32,
     #[prost(message, optional, tag="4")]
     pub upstream: ::core::option::Option<Upstream>,
+    /// Cluster-wide settings the cluster starts with.
+    #[prost(map="string, string", tag="5")]
+    pub settings: ::std::collections::HashMap<::prost::alloc::string::String, ::prost::alloc::string::String>,
 }
 /// Where a standby cluster's leader replicates from.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

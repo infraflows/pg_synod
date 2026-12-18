@@ -1455,6 +1455,7 @@ mod tests {
                 conninfo: "host=upstream port=5432 user=replicator".into(),
                 slot: Some("dr".into()),
             }),
+            settings: Default::default(),
         })
         .unwrap();
         for id in [2, 3] {

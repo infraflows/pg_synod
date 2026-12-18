@@ -43,9 +43,9 @@ use cluster::{ManagedConf, NodeId};
 use protocol::synod::v1 as pb;
 
 /// Files under `pg_synod/` that belong to the member they were copied from.
-const SOURCE_FILES: [&str; 3] = ["raft.redb", "member", "needs_rewind"];
+pub(crate) const SOURCE_FILES: [&str; 3] = ["raft.redb", "member", "needs_rewind"];
 
-const MANAGED_CONF: &str = "pg_synod/managed.conf";
+pub(crate) const MANAGED_CONF: &str = "pg_synod/managed.conf";
 
 /// Settings only the controller may set, through managed.conf.
 const MANAGED_SETTINGS: [&str; 3] = [
@@ -54,7 +54,7 @@ const MANAGED_SETTINGS: [&str; 3] = [
     "synchronous_standby_names",
 ];
 
-const AUTO_CONF: &str = "postgresql.auto.conf";
+pub(crate) const AUTO_CONF: &str = "postgresql.auto.conf";
 
 /// Heads the block of settings clone writes; dropped from a copy of a cloned member.
 const CLONE_HEADER: &str = "# Set by synod clone for this member.";
@@ -166,7 +166,7 @@ fn write_cluster_settings(
 }
 
 /// Creates `dir` readable by its owner only, as PostgreSQL wants its data directory.
-fn create_private_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     if dir.exists() {
         return Ok(());
@@ -234,7 +234,7 @@ fn basebackup(options: &Options, source: &str, slot: &str, create: bool) -> Resu
 }
 
 /// The settings to write for this node, validated.
-fn node_settings(options: &Options) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn node_settings(options: &Options) -> Result<Vec<(String, String)>, String> {
     if options.node_id == 0 {
         return Err("--node-id must be greater than 0".into());
     }
@@ -286,7 +286,7 @@ fn node_settings(options: &Options) -> Result<Vec<(String, String)>, String> {
 
 /// Rewrites postgresql.auto.conf without managed settings or the ones about to be written,
 /// then appends `settings`.
-fn write_auto_conf(pgdata: &Path, settings: &[(String, String)]) -> io::Result<()> {
+pub(crate) fn write_auto_conf(pgdata: &Path, settings: &[(String, String)]) -> io::Result<()> {
     let path = pgdata.join(AUTO_CONF);
     let existing = fs::read_to_string(&path).or_else(|e| match e.kind() {
         io::ErrorKind::NotFound => Ok(String::new()),
@@ -313,7 +313,7 @@ fn write_auto_conf(pgdata: &Path, settings: &[(String, String)]) -> io::Result<(
 }
 
 /// The setting a configuration line assigns, lowercased; `None` for comments and blanks.
-fn setting_name(line: &str) -> Option<String> {
+pub(crate) fn setting_name(line: &str) -> Option<String> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -323,7 +323,7 @@ fn setting_name(line: &str) -> Option<String> {
 }
 
 /// Checks the copied postgresql.conf for what pg_synod needs.
-fn check_copied_config(pgdata: &Path) -> Vec<String> {
+pub(crate) fn check_copied_config(pgdata: &Path) -> Vec<String> {
     let conf = fs::read_to_string(pgdata.join("postgresql.conf")).unwrap_or_default();
     let active = |line: &&str| !line.trim_start().starts_with('#');
     let mut warnings = Vec::new();

@@ -85,6 +85,12 @@ pub struct MemberView {
     pub last_seen_ms: Option<u64>,
     /// Settings that take effect once this member restarts.
     pub pending_restart: Vec<String>,
+    /// WAL segments waiting for this member's archiver.
+    pub archive_waiting: u32,
+    /// How long the oldest of them has waited without the archiver moving on.
+    pub archive_stalled_ms: u64,
+    /// WAL this member's synod_archive slot keeps until the primary archives it.
+    pub archive_slot_retained_bytes: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +105,16 @@ pub struct RestartView {
 pub struct Health {
     pub healthy: bool,
     pub problems: Vec<String>,
+}
+
+/// A duration for people: `45s`, `6m 10s`, `2h 5m`.
+fn duration_text(ms: u64) -> String {
+    let s = ms / 1_000;
+    match s {
+        0..60 => format!("{s}s"),
+        60..3_600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3_600, s % 3_600 / 60),
+    }
 }
 
 fn position_text(p: &pb::WalPosition) -> String {
@@ -204,6 +220,15 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
                 _ => {}
             }
         }
+        if let Some(s) = reachable.filter(|s| s.archive_stalled) {
+            problems.push(format!(
+                "archiving on {} has made no progress for {}: {} WAL segment(s) wait, and the \
+                 standbys keep them too (check archive_command and pg_stat_archiver)",
+                m.name,
+                duration_text(s.archive_stalled_ms),
+                s.archive_waiting
+            ));
+        }
         let position = reachable.and_then(|s| s.position);
         let lag_bytes = match (position, primary_position) {
             (Some(p), Some(primary)) if !is_primary && p.timeline == primary.timeline => {
@@ -235,6 +260,9 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
             pending_restart: reachable
                 .map(|s| s.pending_restart.clone())
                 .unwrap_or_default(),
+            archive_waiting: reachable.map_or(0, |s| s.archive_waiting),
+            archive_stalled_ms: reachable.map_or(0, |s| s.archive_stalled_ms),
+            archive_slot_retained_bytes: reachable.map_or(0, |s| s.archive_slot_retained_bytes),
         });
     }
 
@@ -413,7 +441,21 @@ pub fn render_text(view: &StatusView) -> String {
         let _ = writeln!(out, "ext. slots  {}", slots.join(", "));
     }
     if let Some(archived) = &view.archived {
-        let _ = writeln!(out, "archive     archived up to {archived}");
+        let waiting: Vec<String> = view
+            .members
+            .iter()
+            .filter(|m| m.archive_waiting > 0)
+            .map(|m| format!("{} on {}", m.archive_waiting, m.name))
+            .collect();
+        let _ = if waiting.is_empty() {
+            writeln!(out, "archive     archived up to {archived}")
+        } else {
+            writeln!(
+                out,
+                "archive     archived up to {archived}; segments waiting: {}",
+                waiting.join(", ")
+            )
+        };
     }
     if view.failover_paused {
         let _ = writeln!(out, "maintenance automatic failover paused");
@@ -609,7 +651,7 @@ pub fn config_setting(pgdata: &Path, name: &str) -> Option<String> {
 }
 
 /// Parses one configuration line into (lowercased name, value); `None` for anything else.
-fn parse_setting(line: &str) -> Option<(String, String)> {
+pub(crate) fn parse_setting(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -659,6 +701,7 @@ mod tests {
             replay_lsn: lsn,
             wal_receiver_streaming: streaming,
             pending_restart: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -718,6 +761,32 @@ mod tests {
             archived_lsn: None,
             cluster_level: 1,
         }
+    }
+
+    #[test]
+    fn a_stalled_archiver_is_a_problem() {
+        let mut s = healthy();
+        s.archived_lsn = Some(0x3000000);
+        let primary = s.members[0].status.as_mut().unwrap();
+        primary.archive_waiting = 12;
+        primary.archive_stalled_ms = 370_000;
+        let v = view(&s);
+        assert!(v.health.healthy, "not past the timeout: {:?}", v.health);
+        let text = render_text(&v);
+        assert!(
+            text.contains("archive     archived up to 0/3000000; segments waiting: 12 on pg1"),
+            "{text}"
+        );
+
+        s.members[0].status.as_mut().unwrap().archive_stalled = true;
+        let v = view(&s);
+        assert!(!v.health.healthy);
+        assert!(
+            v.health.problems[0]
+                .starts_with("archiving on pg1 has made no progress for 6m 10s: 12 WAL segment(s)"),
+            "{:?}",
+            v.health
+        );
     }
 
     #[test]

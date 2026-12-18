@@ -48,6 +48,7 @@ fn commands() -> Vec<Command> {
             member: member(1, "dc1"),
             timeline: TimelineId(1),
             upstream: None,
+            settings: [("work_mem".to_owned(), "64MB".to_owned())].into(),
         },
         Command::AddMember(member(2, "dc2").with_role(Role::Learner).with_weight(70)),
         Command::RemoveMember { id: NodeId(4) },
@@ -197,6 +198,7 @@ fn state() -> ClusterState {
         member: member(1, "dc1"),
         timeline: TimelineId(1),
         upstream: None,
+        settings: Default::default(),
     });
     apply(Command::AddMember(member(2, "dc2")));
     apply(Command::AddMember(member(3, "dc1").with_weight(80)));

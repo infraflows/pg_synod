@@ -201,8 +201,9 @@ impl AdminService for AdminServer {
         let member = member_from(request.member)?;
         let timeline = cluster::TimelineId(request.timeline);
         let upstream = request.upstream.map(cluster::Upstream::from);
+        let settings = request.settings.into_iter().collect();
         self.0
-            .bootstrap(request.cluster_id, member, timeline, upstream)
+            .bootstrap(request.cluster_id, member, timeline, upstream, settings)
             .await?;
         Ok(Response::new(pb::BootstrapResponse {}))
     }

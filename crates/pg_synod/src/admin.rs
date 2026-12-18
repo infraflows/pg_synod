@@ -88,6 +88,10 @@ fn member_id(id: i64) -> u64 {
 /// a standby cluster instead: this node, a standby copied from that upstream (synod clone
 /// --source), leads it as its standby leader and keeps replicating from the upstream, through
 /// `upstream_slot` if given.
+///
+/// The cluster starts with the cluster-wide settings in this node's managed.conf, such as
+/// those a copy or a restored backup (synod restore) brought along; a fresh data directory
+/// has none. Settings that cannot be cluster-wide, such as a recovery target, are left out.
 #[pg_extern]
 fn bootstrap(
     upstream: default!(Option<&str>, "NULL"),
@@ -108,20 +112,35 @@ fn bootstrap(
     if cluster_id.is_empty() {
         error!("pg_synod: synod.group_name is not set");
     }
+    let settings: std::collections::BTreeMap<String, String> =
+        crate::managed_conf::read(&crate::files::data_dir())
+            .map(|conf| conf.settings)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(name, value)| cluster::settings::validate_setting(name, value).is_ok())
+            .collect();
+    let kept = settings.len();
     let request = pb::BootstrapRequest {
         cluster_id: cluster_id.clone(),
         member: Some(member.into()),
         timeline: obs.position.timeline.0,
+        settings: settings.into_iter().collect(),
         upstream: upstream.map(|conninfo| pb::Upstream {
             conninfo: conninfo.to_owned(),
             slot: upstream_slot.map(str::to_owned),
         }),
     };
     call_local(|mut c| async move { c.bootstrap(request).await });
+    let kept = match kept {
+        0 => String::new(),
+        n => format!(", keeping {n} cluster setting(s) from managed.conf"),
+    };
     if upstream.is_some() {
-        format!("bootstrapped standby cluster {cluster_id:?} with this node as standby leader")
+        format!(
+            "bootstrapped standby cluster {cluster_id:?} with this node as standby leader{kept}"
+        )
     } else {
-        format!("bootstrapped cluster {cluster_id:?} with this node as primary")
+        format!("bootstrapped cluster {cluster_id:?} with this node as primary{kept}")
     }
 }
 

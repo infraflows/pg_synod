@@ -79,4 +79,15 @@ message NodeStatus {
   // Settings changed in the configuration that take effect only once the server restarts
   // (pg_settings.pending_restart).
   repeated string pending_restart = 5;
+  // A server that archives: WAL segments waiting for the archiver.
+  uint32 archive_waiting = 6;
+  // How long the oldest waiting segment has waited without the archiver moving on, in
+  // milliseconds; 0 when nothing waits.
+  uint64 archive_stalled_ms = 7;
+  // Whether that is longer than the node's synod.archive_stall_timeout.
+  bool archive_stalled = 8;
+  // pg_stat_archiver.failed_count: failed archive_command runs since the statistics were reset.
+  uint64 archive_failed_count = 9;
+  // Bytes of WAL the synod_archive slot keeps on this node; 0 without the slot.
+  uint64 archive_slot_retained_bytes = 10;
 }

@@ -245,8 +245,8 @@ mod tests {
         fs::write(status.join("00000002.history.ready"), "").unwrap();
         fs::write(status.join(format!("{}.partial.ready", seg(1, 6))), "").unwrap();
         assert_eq!(
-            crate::files::oldest_unarchived(&dir, size).unwrap(),
-            Some(Lsn(7 * size))
+            crate::files::archive_backlog(&dir, size).unwrap(),
+            (Some(Lsn(7 * size)), 1)
         );
 
         let range = WalSegments {
@@ -264,8 +264,8 @@ mod tests {
         assert!(status.join(format!("{}.ready", seg(1, 3))).exists());
         assert_eq!(crate::files::rearchived(&dir), Some(TimelineId(2)));
         assert_eq!(
-            crate::files::oldest_unarchived(&dir, size).unwrap(),
-            Some(Lsn(3 * size))
+            crate::files::archive_backlog(&dir, size).unwrap(),
+            (Some(Lsn(3 * size)), 2)
         );
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -157,6 +157,7 @@ impl World {
                 member: member(0),
                 timeline: TimelineId(1),
                 upstream: None,
+                settings: Default::default(),
             })
             .unwrap();
         for i in 1..n {

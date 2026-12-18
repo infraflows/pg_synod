@@ -5,6 +5,7 @@
 //! - `preflight`: runs as systemd `ExecStartPre`; when the worker asked for a rewind it runs
 //!   pg_rewind against the primary and leaves the node ready to start as a standby;
 //! - `clone`: creates the data directory of a new member from an existing one;
+//! - `restore`: makes a backup the first member of a new cluster, recovered to a point in time;
 //! - `witness`: runs a vote-only Raft member that has no PostgreSQL;
 //! - `status`: shows the cluster as one member sees it, with a health verdict;
 //! - `conninfo`: prints a multi-host libpq connection string over the members.
@@ -12,6 +13,7 @@
 mod admin;
 mod clone;
 mod preflight;
+mod restore;
 mod status;
 mod witness;
 
@@ -41,6 +43,20 @@ commands:
               pg_basebackup (%p is the data directory), and the copy catches up from the
               archive through restore_command; --target then only supplies the cluster
               settings
+  restore -D <pgdata> [--clone-command <command>]
+          [--target-time <time> | --target-lsn <lsn> | --target-name <name> |
+           --target-xid <xid> | --target-latest] [--target-timeline <timeline>]
+          --node-id <id> --node-name <name> --local-address <host:port>
+          --replication-conninfo <conninfo> [--set <name>=<value>]...
+          [--cluster-set <name>=<value>]...
+              make a backup the first member of a new cluster: restore it with the
+              clone command (or restore it into pgdata beforehand), recover from the
+              archive up to the target (by default one the restore tool set, or else
+              the end of the archive) and promote; then start the server and, once it
+              left recovery, run SELECT synod.bootstrap(). The old cluster's settings
+              carry over; --cluster-set changes them for the new cluster (give it its
+              own archive_command); --set takes this node's own, such as
+              synod.group_name and synod.seeds
   witness --node-id <id> --node-name <name> --listen <host:port> --data-dir <dir>
           [--advertise <host:port>] [--seed <host:port>]... [--http <host:port>]
           [--http-cert <file> --http-key <file>] [--http-allow <addresses>]
@@ -105,6 +121,7 @@ fn main() -> ExitCode {
         }
         Some("preflight") => preflight_command(&args[1..]),
         Some("clone") => clone_command(&args[1..]),
+        Some("restore") => restore_cmd(&args[1..]),
         Some("status") => status_command(&args[1..]),
         Some("conninfo") => conninfo_command(&args[1..]),
         Some("witness") => witness_command(&args[1..]),
@@ -290,6 +307,123 @@ fn clone_command(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("synod clone: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn restore_cmd(args: &[String]) -> ExitCode {
+    let usage_error = |message: &str| {
+        eprintln!("synod restore: {message}\n\n{USAGE}");
+        ExitCode::from(2)
+    };
+    let mut pgdata = std::env::var_os("PGDATA").map(PathBuf::from);
+    let (mut node_id, mut node_name, mut local_address, mut replication_conninfo) =
+        (None, None, None, None);
+    let (mut clone_command, mut target, mut target_timeline) = (None, None, None);
+    let (mut settings, mut cluster_settings) = (Vec::new(), Vec::new());
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--target-latest" {
+            if target.replace(restore::Target::Latest).is_some() {
+                return usage_error("give one recovery target");
+            }
+            continue;
+        }
+        let Some(value) = args.next() else {
+            return usage_error(&format!("{arg} needs a value"));
+        };
+        let pair = |value: &str| {
+            value
+                .split_once('=')
+                .map(|(n, v)| (n.to_owned(), v.to_owned()))
+        };
+        let new_target = match arg.as_str() {
+            "--target-time" => Some(restore::Target::Time(value.clone())),
+            "--target-lsn" => Some(restore::Target::Lsn(value.clone())),
+            "--target-name" => Some(restore::Target::Name(value.clone())),
+            "--target-xid" => Some(restore::Target::Xid(value.clone())),
+            _ => None,
+        };
+        if let Some(new_target) = new_target {
+            if target.replace(new_target).is_some() {
+                return usage_error("give one recovery target");
+            }
+            continue;
+        }
+        match arg.as_str() {
+            "-D" | "--pgdata" => pgdata = Some(value.into()),
+            "--clone-command" => clone_command = Some(value.clone()),
+            "--target-timeline" => target_timeline = Some(value.clone()),
+            "--node-id" => match value.parse() {
+                Ok(id) => node_id = Some(id),
+                Err(_) => return usage_error(&format!("--node-id {value:?} is not a number")),
+            },
+            "--node-name" => node_name = Some(value.clone()),
+            "--local-address" => local_address = Some(value.clone()),
+            "--replication-conninfo" => replication_conninfo = Some(value.clone()),
+            "--set" => match pair(value) {
+                Some(setting) => settings.push(setting),
+                None => return usage_error(&format!("--set {value:?} is not name=value")),
+            },
+            "--cluster-set" => match pair(value) {
+                Some(setting) => cluster_settings.push(setting),
+                None => return usage_error(&format!("--cluster-set {value:?} is not name=value")),
+            },
+            other => return usage_error(&format!("unknown option {other}")),
+        }
+    }
+    let (
+        Some(pgdata),
+        Some(node_id),
+        Some(node_name),
+        Some(local_address),
+        Some(replication_conninfo),
+    ) = (
+        pgdata,
+        node_id,
+        node_name,
+        local_address,
+        replication_conninfo,
+    )
+    else {
+        return usage_error(
+            "-D, --node-id, --node-name, --local-address and --replication-conninfo are required",
+        );
+    };
+    let options = restore::Options {
+        node: clone::Options {
+            pgdata,
+            source: None,
+            clone_command,
+            cluster_settings: None,
+            node_id,
+            node_name,
+            local_address,
+            replication_conninfo,
+            settings,
+            pg_basebackup: PathBuf::from("pg_basebackup"),
+        },
+        target,
+        target_timeline,
+        cluster_settings,
+    };
+    match restore::run(&options) {
+        Ok(report) => {
+            for warning in &report.warnings {
+                eprintln!("synod restore: warning: {warning}");
+            }
+            println!(
+                "synod restore: {} is ready to recover as member {} ({}) of a new cluster; start \
+                 the server and, once it left recovery, run SELECT synod.bootstrap()",
+                options.node.pgdata.display(),
+                options.node.node_id,
+                options.node.node_name
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("synod restore: {e}");
             ExitCode::FAILURE
         }
     }

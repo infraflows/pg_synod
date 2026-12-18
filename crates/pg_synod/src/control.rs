@@ -49,6 +49,8 @@ pub struct ControlLoop {
     slot_sweep_at: Instant,
     /// The replay position last seen and since when it has not moved.
     replay_seen: (cluster::Lsn, Instant),
+    /// The oldest segment last seen waiting for the archiver, and since when.
+    archive_seen: (Option<cluster::Lsn>, Instant),
     /// Whether this server accepts each cluster setting value checked so far.
     setting_checks: BTreeMap<(String, String), bool>,
     /// When the extension's SQL version was last compared with this library's.
@@ -75,6 +77,7 @@ impl ControlLoop {
             was_streaming: false,
             slot_sweep_at: Instant::now(),
             replay_seen: (cluster::Lsn(0), Instant::now()),
+            archive_seen: (None, Instant::now()),
             setting_checks: BTreeMap::new(),
             sql_version_checked: None,
             sql_version_reported: None,
@@ -145,12 +148,45 @@ impl ControlLoop {
         let Some(sql) = spi::observe(!obs.in_recovery) else {
             return;
         };
+        let (archive_mode, wal_segment_size) = archive_settings();
+        let archives = match archive_mode {
+            ArchiveMode::On => !obs.in_recovery,
+            ArchiveMode::Always => true,
+            ArchiveMode::Off => false,
+        };
+        let backlog = if archives {
+            self.archive_backlog(wal_segment_size)
+        } else {
+            self.archive_seen = (None, Instant::now());
+            None
+        };
+        let waiting = backlog.map_or(0, |(_, n)| n);
+        let stalled_for = if waiting > 0 {
+            self.archive_seen.1.elapsed()
+        } else {
+            Duration::ZERO
+        };
+        // The archive slot keeps what lies between its restart_lsn and this node's WAL.
+        let here = if obs.in_recovery {
+            obs.replay_lsn
+        } else {
+            obs.position.lsn
+        };
+        let retained = sql
+            .slot_positions
+            .get(cluster::render::ARCHIVE_SLOT)
+            .map_or(0, |slot| here.0.saturating_sub(slot.0));
         node.set_local_status(Some(pb::NodeStatus {
             in_recovery: obs.in_recovery,
             position: Some(obs.position.into()),
             replay_lsn: obs.replay_lsn.0,
             wal_receiver_streaming: obs.wal_receiver_streaming,
             pending_restart: sql.pending_restart.clone(),
+            archive_waiting: waiting,
+            archive_stalled_ms: u64::try_from(stalled_for.as_millis()).unwrap_or(u64::MAX),
+            archive_stalled: waiting > 0 && stalled_for >= guc::archive_stall_timeout(),
+            archive_failed_count: sql.archive_failed_count,
+            archive_slot_retained_bytes: retained,
         }));
 
         let state = node.cluster_state().borrow().as_ref().clone();
@@ -170,10 +206,12 @@ impl ControlLoop {
             self.replay_seen = (obs.replay_lsn, Instant::now());
             self.progressed_at = Instant::now();
         }
-        let (archive_mode, wal_segment_size) = archive_settings();
+        // The primary's progress: the oldest segment waiting, or else the one being written.
+        let writing = cluster::Lsn(obs.position.lsn.0 / wal_segment_size * wal_segment_size);
         let unarchived_from = (archive_mode == ArchiveMode::On && !obs.in_recovery)
-            .then(|| self.unarchived_from(obs.position.lsn, wal_segment_size))
-            .flatten();
+            .then_some(backlog)
+            .flatten()
+            .map(|(oldest, _)| oldest.map_or(writing, |o| o.min(writing)));
         let local = LocalObservation {
             in_recovery: obs.in_recovery,
             position: obs.position,
@@ -230,12 +268,16 @@ impl ControlLoop {
         }
     }
 
-    /// The start of the oldest segment this primary has not archived: the oldest one marked
-    /// ready, or else the segment it writes into.
-    fn unarchived_from(&mut self, flush: cluster::Lsn, segment_size: u64) -> Option<cluster::Lsn> {
-        let writing = cluster::Lsn(flush.0 / segment_size * segment_size);
-        match files::oldest_unarchived(&self.data_dir, segment_size) {
-            Ok(oldest) => Some(oldest.map_or(writing, |o| o.min(writing))),
+    /// The segments waiting for this server's archiver: the oldest, and how many. Notes when
+    /// the oldest last changed, which is how long the archiver has been stuck on it.
+    fn archive_backlog(&mut self, segment_size: u64) -> Option<(Option<cluster::Lsn>, u32)> {
+        match files::archive_backlog(&self.data_dir, segment_size) {
+            Ok(backlog) => {
+                if self.archive_seen.0 != backlog.0 {
+                    self.archive_seen = (backlog.0, Instant::now());
+                }
+                Some(backlog)
+            }
             Err(e) => {
                 self.problem(format!("cannot read the archive status: {e}"));
                 None

@@ -14,7 +14,10 @@
         "level": 1
       },
       "timeline": 1,
-      "upstream": null
+      "upstream": null,
+      "settings": {
+        "work_mem": "64MB"
+      }
     }
   },
   {

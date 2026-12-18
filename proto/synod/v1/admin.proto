@@ -53,6 +53,8 @@ message BootstrapRequest {
   // set, a standby of that upstream, which then leads a standby cluster.
   uint32 timeline = 3;
   Upstream upstream = 4;
+  // Cluster-wide settings the cluster starts with.
+  map<string, string> settings = 5;
 }
 
 // Where a standby cluster's leader replicates from.

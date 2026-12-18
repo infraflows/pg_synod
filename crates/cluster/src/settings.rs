@@ -37,6 +37,12 @@ pub fn validate_setting(name: &str, value: &str) -> Result<(), String> {
     if REFUSED.contains(&name) || name.starts_with("synod.") {
         return Err(format!("{name} cannot be set cluster-wide"));
     }
+    // A recovery target would stop every standby's replay there.
+    if name.starts_with("recovery_target") {
+        return Err(format!(
+            "{name} is for one server's recovery, not cluster-wide"
+        ));
+    }
     if value.len() > MAX_VALUE || value.chars().any(char::is_control) {
         return Err(format!(
             "the value of {name} must be at most {MAX_VALUE} bytes without control characters"
@@ -87,6 +93,7 @@ mod tests {
             ("synod.node_id", "1"),
             ("data_directory", "/x"),
             ("hot_standby", "off"),
+            ("recovery_target_time", "2026-01-01 00:00"),
             ("wal_level", "minimal"),
             ("Work_Mem", "1MB"),
             ("a.b.c", "1"),

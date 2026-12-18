@@ -84,6 +84,10 @@ pub enum Command {
         /// its standby leader. See [`Upstream`].
         #[serde(default)]
         upstream: Option<Upstream>,
+        /// Cluster-wide settings the cluster starts with, such as those of the cluster a
+        /// restored backup came from.
+        #[serde(default)]
+        settings: BTreeMap<String, String>,
     },
     AddMember(Member),
     /// Only non-voters outside every active sync config can be removed: demote to learner first,
@@ -571,12 +575,17 @@ impl ClusterState {
                 member,
                 timeline,
                 upstream,
+                settings,
             } => {
                 if upstream
                     .as_ref()
                     .is_some_and(|u| u.conninfo.trim().is_empty())
                 {
                     return Err(ApplyError::EmptyUpstream);
+                }
+                for (name, value) in &settings {
+                    crate::settings::validate_setting(name, value)
+                        .map_err(ApplyError::InvalidSetting)?;
                 }
                 if self.cluster_id.is_some() {
                     return Err(ApplyError::AlreadyBootstrapped);
@@ -600,6 +609,7 @@ impl ClusterState {
                 )));
                 self.cluster_id = Some(cluster_id);
                 self.upstream = upstream;
+                self.settings = settings;
             }
             Command::AddMember(member) => {
                 self.require_stable()?;
@@ -1083,6 +1093,7 @@ pub(crate) mod tests {
             member: member(1),
             timeline: TimelineId(1),
             upstream: None,
+            settings: Default::default(),
         })
         .unwrap();
         for id in 2..=n {
@@ -1106,6 +1117,33 @@ pub(crate) mod tests {
             timeline: TimelineId(1),
             lsn: Lsn(lsn),
         }
+    }
+
+    #[test]
+    fn bootstrap_starts_with_valid_cluster_settings() {
+        let bootstrap = |settings: &[(&str, &str)]| Command::Bootstrap {
+            cluster_id: "restored".into(),
+            member: member(1),
+            timeline: TimelineId(4),
+            upstream: None,
+            settings: settings
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let mut s = ClusterState::new();
+        assert!(matches!(
+            s.apply(bootstrap(&[("recovery_target_time", "2026-12-18")])),
+            Err(ApplyError::InvalidSetting(_))
+        ));
+        assert_eq!(s, ClusterState::new());
+        s.apply(bootstrap(&[
+            ("work_mem", "64MB"),
+            ("restore_command", "cp /a/%f %p"),
+        ]))
+        .unwrap();
+        assert_eq!(s.settings.get("work_mem").map(String::as_str), Some("64MB"));
+        assert_eq!(s.settings.len(), 2);
     }
 
     #[test]
@@ -1566,6 +1604,7 @@ pub(crate) mod tests {
             member: member(1),
             timeline: TimelineId(3),
             upstream: Some(upstream.clone()),
+            settings: Default::default(),
         })
         .unwrap();
         for id in [2, 3] {

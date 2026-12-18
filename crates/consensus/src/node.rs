@@ -411,7 +411,7 @@ impl SynodNode {
         timeline: TimelineId,
     ) -> Result<(), Error> {
         self.inner
-            .bootstrap(cluster_id, member, timeline, None)
+            .bootstrap(cluster_id, member, timeline, None, BTreeMap::new())
             .await
     }
 
@@ -425,7 +425,13 @@ impl SynodNode {
         upstream: cluster::Upstream,
     ) -> Result<(), Error> {
         self.inner
-            .bootstrap(cluster_id, member, timeline, Some(upstream))
+            .bootstrap(
+                cluster_id,
+                member,
+                timeline,
+                Some(upstream),
+                BTreeMap::new(),
+            )
             .await
     }
 
@@ -611,6 +617,7 @@ impl Inner {
         member: Member,
         timeline: TimelineId,
         upstream: Option<cluster::Upstream>,
+        settings: BTreeMap<String, String>,
     ) -> Result<(), Error> {
         if member.id.0 != self.id {
             return Err(Error::Invalid(format!(
@@ -631,6 +638,7 @@ impl Inner {
             member,
             timeline,
             upstream,
+            settings,
         })
         .await
     }

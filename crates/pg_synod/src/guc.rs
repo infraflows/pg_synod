@@ -27,6 +27,10 @@ pub static FLOW_CONTROL_MAX_DELAY_MS: GucSetting<i32> = GucSetting::<i32>::new(1
 /// Whether a standby that cannot stream for synod.reclone_after copies its data afresh.
 pub static AUTO_RECLONE: GucSetting<bool> = GucSetting::<bool>::new(true);
 
+/// How long WAL may wait for the archiver without progress before it counts as stalled, in
+/// milliseconds.
+pub static ARCHIVE_STALL_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(300_000);
+
 /// Shell command that restores a backup into `%p` when a standby is copied afresh; read by
 /// `synod preflight`, registered so the server accepts it.
 pub static CLONE_COMMAND: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
@@ -307,6 +311,16 @@ pub fn register() {
         GucContext::Sighup,
         GucFlags::default(),
     );
+    GucRegistry::define_int_guc(
+        c"synod.archive_stall_timeout",
+        c"How long WAL may wait for the archiver without progress before archiving counts as stalled.",
+        c"A stalled archiver is reported in synod status (as a problem), in the heartbeat and in the metrics; WAL piles up on the primary and, through the synod_archive slot, on the standbys.",
+        &ARCHIVE_STALL_TIMEOUT_MS,
+        1_000,
+        i32::MAX,
+        GucContext::Sighup,
+        GucFlags::UNIT_MS,
+    );
     GucRegistry::define_string_guc(
         c"synod.clone_command",
         c"Shell command that restores a backup when synod preflight copies this node afresh.",
@@ -504,6 +518,12 @@ pub fn flow_config() -> cluster::flow::FlowConfig {
         max_lag: kb * 1024,
         max_delay: std::time::Duration::from_millis(ms),
     }
+}
+
+pub fn archive_stall_timeout() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        u64::try_from(ARCHIVE_STALL_TIMEOUT_MS.get()).unwrap_or(300_000),
+    )
 }
 
 pub fn reclone_after() -> Option<std::time::Duration> {

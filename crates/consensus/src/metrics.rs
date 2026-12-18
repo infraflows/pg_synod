@@ -181,6 +181,38 @@ pub(crate) fn render(inner: &Inner, view: &View) -> String {
             "Replayed WAL position.",
             [(vec![], local.replay_lsn as f64)],
         );
+        out.gauge(
+            "synod_archive_waiting_segments",
+            "WAL segments waiting for this server's archiver.",
+            [(vec![], f64::from(local.archive_waiting))],
+        );
+        out.gauge(
+            "synod_archive_stalled_seconds",
+            "How long the oldest waiting segment has waited without the archiver moving on.",
+            [(vec![], local.archive_stalled_ms as f64 / 1_000.0)],
+        );
+        out.gauge(
+            "synod_archive_stalled",
+            "Whether that is longer than synod.archive_stall_timeout.",
+            [(vec![], flag(local.archive_stalled))],
+        );
+        out.gauge(
+            "synod_archive_failed_count",
+            "Failed archive_command runs since the archiver statistics were reset.",
+            [(vec![], local.archive_failed_count as f64)],
+        );
+        out.gauge(
+            "synod_archive_slot_retained_bytes",
+            "WAL the synod_archive slot keeps on this node until the primary archives it.",
+            [(vec![], local.archive_slot_retained_bytes as f64)],
+        );
+    }
+    if let Some(archived) = state.archived {
+        out.gauge(
+            "synod_cluster_archived_lsn_bytes",
+            "Every WAL segment before this position is archived, as the primary last reported.",
+            [(vec![], archived.0 as f64)],
+        );
     }
 
     if leader {
@@ -218,6 +250,27 @@ pub(crate) fn render(inner: &Inner, view: &View) -> String {
             peers
                 .iter()
                 .map(|(id, (_, s))| (named(id), s.replay_lsn as f64)),
+        );
+        out.gauge(
+            "synod_member_archive_waiting_segments",
+            "WAL segments waiting for each member's archiver (Raft leader only).",
+            peers
+                .iter()
+                .map(|(id, (_, s))| (named(id), f64::from(s.archive_waiting))),
+        );
+        out.gauge(
+            "synod_member_archive_stalled",
+            "Whether each member's archiver is stalled (Raft leader only).",
+            peers
+                .iter()
+                .map(|(id, (_, s))| (named(id), flag(s.archive_stalled))),
+        );
+        out.gauge(
+            "synod_member_archive_slot_retained_bytes",
+            "WAL each member's synod_archive slot keeps (Raft leader only).",
+            peers
+                .iter()
+                .map(|(id, (_, s))| (named(id), s.archive_slot_retained_bytes as f64)),
         );
         if let Some(primary_lsn) = primary_lsn {
             out.gauge(

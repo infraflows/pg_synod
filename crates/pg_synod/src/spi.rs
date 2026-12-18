@@ -68,6 +68,8 @@ pub struct SpiObservation {
     pub pending_restart: Vec<String>,
     /// restart_lsn of the physical slots kept for external consumers.
     pub slot_positions: BTreeMap<String, Lsn>,
+    /// pg_stat_archiver.failed_count.
+    pub archive_failed_count: u64,
 }
 
 pub fn observe(primary: bool) -> Option<SpiObservation> {
@@ -131,7 +133,9 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
         let mut pending_restart = Vec::new();
         Spi::connect(|client| {
             let rows = client.select(
-                "SELECT name::text FROM pg_settings WHERE pending_restart ORDER BY name",
+                // A recovery target only mattered to the recovery of a restored backup.
+                "SELECT name::text FROM pg_settings WHERE pending_restart \
+                 AND name NOT LIKE 'recovery\\_target%' ORDER BY name",
                 None,
                 &[],
             )?;
@@ -162,7 +166,10 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
             Ok::<_, pgrx::spi::Error>(())
         })
         .unwrap_or_else(|e| warning!("pg_synod: reading external and archive slots: {e}"));
+        let archive_failed_count =
+            select_one::<i64>("SELECT failed_count FROM pg_stat_archiver").unwrap_or(0);
         SpiObservation {
+            archive_failed_count: u64::try_from(archive_failed_count).unwrap_or(0),
             managed,
             replication,
             replay,
