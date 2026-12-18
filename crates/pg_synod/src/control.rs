@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use cluster::{Action, ClusterState, Controller, LocalObservation, Term, WalReceiver};
+use cluster::{Action, ArchiveMode, ClusterState, Controller, LocalObservation, Term, WalReceiver};
 use consensus::SynodNode;
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::prelude::*;
@@ -40,8 +40,9 @@ pub struct ControlLoop {
     /// The last problem logged, to avoid repeating it every cycle.
     last_problem: Option<String>,
     flow: cluster::flow::FlowControl,
-    /// When the wal_receiver was last seen streaming, or this node not in recovery.
-    streamed_at: Instant,
+    /// When this node last made progress: the wal_receiver seen streaming, replay moving, or
+    /// the node not in recovery.
+    progressed_at: Instant,
     /// Whether the wal_receiver streamed at the previous cycle.
     was_streaming: bool,
     /// When this node last looked for leftover slots as a standby.
@@ -70,7 +71,7 @@ impl ControlLoop {
             conf_problem_reported: false,
             last_problem: None,
             flow: cluster::flow::FlowControl::default(),
-            streamed_at: Instant::now(),
+            progressed_at: Instant::now(),
             was_streaming: false,
             slot_sweep_at: Instant::now(),
             replay_seen: (cluster::Lsn(0), Instant::now()),
@@ -159,13 +160,20 @@ impl ControlLoop {
         // A wal_receiver that the primary turns away (the WAL it asks for is gone) streams
         // for an instant every few seconds: only two cycles in a row count as streaming, or
         // such a standby would never be found stuck.
+        // Replay moving counts too: a standby restoring WAL from the archive catches up
+        // without streaming.
         if (obs.wal_receiver_streaming && self.was_streaming) || !obs.in_recovery {
-            self.streamed_at = Instant::now();
+            self.progressed_at = Instant::now();
         }
         self.was_streaming = obs.wal_receiver_streaming;
         if self.replay_seen.0 != obs.replay_lsn {
             self.replay_seen = (obs.replay_lsn, Instant::now());
+            self.progressed_at = Instant::now();
         }
+        let (archive_mode, wal_segment_size) = archive_settings();
+        let unarchived_from = (archive_mode == ArchiveMode::On && !obs.in_recovery)
+            .then(|| self.unarchived_from(obs.position.lsn, wal_segment_size))
+            .flatten();
         let local = LocalObservation {
             in_recovery: obs.in_recovery,
             position: obs.position,
@@ -182,12 +190,16 @@ impl ControlLoop {
             timeline_history: files::timeline_history(&self.data_dir, obs.position.timeline),
             replication: sql.replication,
             stale_logical_slots: sql.stale_logical_slots,
-            not_streaming_for: self.streamed_at.elapsed(),
+            no_progress_for: self.progressed_at.elapsed(),
             rejected_settings: self.rejected_settings(&state),
             restarted_for: files::restarted_for(&self.data_dir),
             slot_positions: sql.slot_positions.clone(),
             replay_stalled: !obs.wal_receiver_streaming
                 && self.replay_seen.1.elapsed() >= REPLAY_STALL,
+            archive_mode,
+            unarchived_from,
+            rearchived: files::rearchived(&self.data_dir),
+            wal_segment_size,
         };
 
         self.controller.set_failover_slots(guc::failover_slots());
@@ -215,6 +227,19 @@ impl ControlLoop {
         }
         if !writes_conf {
             self.conf_not_in_effect_since = None;
+        }
+    }
+
+    /// The start of the oldest segment this primary has not archived: the oldest one marked
+    /// ready, or else the segment it writes into.
+    fn unarchived_from(&mut self, flush: cluster::Lsn, segment_size: u64) -> Option<cluster::Lsn> {
+        let writing = cluster::Lsn(flush.0 / segment_size * segment_size);
+        match files::oldest_unarchived(&self.data_dir, segment_size) {
+            Ok(oldest) => Some(oldest.map_or(writing, |o| o.min(writing))),
+            Err(e) => {
+                self.problem(format!("cannot read the archive status: {e}"));
+                None
+            }
         }
     }
 
@@ -259,6 +284,27 @@ impl ControlLoop {
             Action::ReconcileSlots(slots) => spi::reconcile_slots(&slots),
             Action::DropLogicalSlots(slots) => spi::drop_logical_slots(&slots),
             Action::AdvanceSlots(targets) => spi::advance_slots(&targets),
+            Action::Rearchive { timeline, segments } => {
+                let (_, size) = archive_settings();
+                match files::rearchive(&self.data_dir, timeline, &segments, size) {
+                    Ok(done) => {
+                        if done.marked > 0 {
+                            log!(
+                                "pg_synod: handed {} WAL segments of earlier timelines to the archiver, which the previous primary may not have archived",
+                                done.marked
+                            );
+                        }
+                        if !done.missing.is_empty() {
+                            warning!(
+                                "pg_synod: {} WAL segments the previous primary may not have archived are gone from pg_wal (first {}); the archive lacks them unless it archived them after all",
+                                done.missing.len(),
+                                done.missing[0]
+                            );
+                        }
+                    }
+                    Err(e) => self.problem(format!("cannot hand WAL back to the archiver: {e}")),
+                }
+            }
             Action::Fence => {
                 if !fence::is_fenced() {
                     fence::set_fenced();
@@ -303,8 +349,8 @@ impl ControlLoop {
                 match files::request_reclone(&self.data_dir, &source_conninfo) {
                     Ok(()) => {
                         log!(
-                            "pg_synod: this standby has not streamed from the primary for {:?}; shutting down for synod preflight to copy the data directory afresh",
-                            self.streamed_at.elapsed()
+                            "pg_synod: this standby has neither streamed from the primary nor replayed WAL for {:?}; shutting down for synod preflight to copy the data directory afresh",
+                            self.progressed_at.elapsed()
                         );
                         self.stop_server();
                     }
@@ -449,6 +495,18 @@ impl ControlLoop {
             self.last_problem = Some(message);
         }
     }
+}
+
+/// The server's archive_mode, and its wal_segment_size in bytes.
+fn archive_settings() -> (ArchiveMode, u64) {
+    // SAFETY: plain settings of this process, read on its only thread that touches them.
+    let (mode, size) = unsafe { (pg_sys::XLogArchiveMode, pg_sys::wal_segment_size) };
+    let mode = match mode as u32 {
+        pg_sys::ArchiveMode::ARCHIVE_MODE_ON => ArchiveMode::On,
+        pg_sys::ArchiveMode::ARCHIVE_MODE_ALWAYS => ArchiveMode::Always,
+        _ => ArchiveMode::Off,
+    };
+    (mode, u64::try_from(size).unwrap_or(16 << 20).max(1))
 }
 
 /// The same as `pg_reload_conf()`.

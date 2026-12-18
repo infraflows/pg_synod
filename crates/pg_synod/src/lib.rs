@@ -222,6 +222,54 @@ mod tests {
         assert!(crate::files::parse_history("# comment\n", TimelineId(2)).is_empty());
     }
 
+    #[pg_test]
+    fn rearchive_hands_done_segments_back_to_the_archiver() {
+        use cluster::{Lsn, TimelineId, WalSegments};
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("pg_synod_archive_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let status = dir.join("pg_wal/archive_status");
+        fs::create_dir_all(&status).unwrap();
+        let size = 16u64 << 20;
+        let seg = |tli, segno| crate::files::segment_name(TimelineId(tli), segno, size);
+        assert_eq!(seg(1, 0x100), "000000010000000100000000");
+        // Timeline 1, segments 2..=5 received as a standby; 4 is gone already, 5 has no
+        // status yet. A ready segment of the current timeline is the oldest unarchived one.
+        for segno in [2, 3, 5] {
+            fs::write(dir.join("pg_wal").join(seg(1, segno)), "").unwrap();
+        }
+        for segno in [2, 3, 4] {
+            fs::write(status.join(format!("{}.done", seg(1, segno))), "").unwrap();
+        }
+        fs::write(status.join(format!("{}.ready", seg(2, 7))), "").unwrap();
+        fs::write(status.join("00000002.history.ready"), "").unwrap();
+        fs::write(status.join(format!("{}.partial.ready", seg(1, 6))), "").unwrap();
+        assert_eq!(
+            crate::files::oldest_unarchived(&dir, size).unwrap(),
+            Some(Lsn(7 * size))
+        );
+
+        let range = WalSegments {
+            timeline: TimelineId(1),
+            from: Lsn(3 * size),
+            to: Lsn(6 * size),
+        };
+        let outcome = crate::files::rearchive(&dir, TimelineId(2), &[range], size).unwrap();
+        assert_eq!(outcome.marked, 1);
+        assert_eq!(outcome.missing, vec![seg(1, 4)]);
+        assert!(
+            status.join(format!("{}.done", seg(1, 2))).exists(),
+            "before the range"
+        );
+        assert!(status.join(format!("{}.ready", seg(1, 3))).exists());
+        assert_eq!(crate::files::rearchived(&dir), Some(TimelineId(2)));
+        assert_eq!(
+            crate::files::oldest_unarchived(&dir, size).unwrap(),
+            Some(Lsn(3 * size))
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[pg_test(error = "invalid configuration parameter name \"synod.no_such_setting\"")]
     fn synod_prefix_is_reserved() {
         Spi::run("SET synod.no_such_setting = 1").unwrap();

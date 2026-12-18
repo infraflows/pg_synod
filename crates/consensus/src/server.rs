@@ -486,6 +486,7 @@ pub fn status_response(
         cluster_level: state.level(),
         failover_paused: state.failover_paused,
         upstream: state.upstream.clone().map(pb::Upstream::from),
+        archived_lsn: state.archived.map(|l| l.0),
         external_slots: state
             .external_slots
             .iter()

@@ -69,6 +69,9 @@ pub fn primary_conninfo(primary: &Member, self_name: &str, dbname: Option<&str>)
     conninfo
 }
 
+/// Physical replication slot that keeps WAL not archived yet; see `ClusterState::archived`.
+pub const ARCHIVE_SLOT: &str = "synod_archive";
+
 /// Name of the physical replication slot kept for external consumer `name`.
 pub fn external_slot_name(name: &str) -> String {
     format!("synod_ext_{name}")

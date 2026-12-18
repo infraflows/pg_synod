@@ -176,6 +176,13 @@ pub enum Command {
         node: NodeId,
         positions: BTreeMap<String, Lsn>,
     },
+    /// The primary's WAL archiving progress (see [`ClusterState::archived`]): the start of
+    /// the oldest segment not yet archived, or `None` when it does not archive with
+    /// `archive_mode = on`.
+    ReportArchived {
+        node: NodeId,
+        upto: Option<Lsn>,
+    },
     /// Relaxed mode only: run without synchronous standbys (or again with them). Proposed by
     /// the leader when none of the primary's sync standbys is available, and when one is back.
     SetSyncDegraded {
@@ -230,6 +237,7 @@ impl Command {
             | Command::SetUpstream { .. }
             | Command::SetExternalSlot { .. }
             | Command::ReportExternalSlots { .. }
+            | Command::ReportArchived { .. }
             | Command::SetSyncDegraded { .. }
             | Command::SetSetting { .. }
             | Command::SetZone { .. }
@@ -380,6 +388,13 @@ pub struct ClusterState {
     /// the WAL the consumer needs.
     #[serde(default)]
     pub external_slots: BTreeMap<String, Option<Lsn>>,
+    /// WAL archiving with `archive_mode = on`: every segment before this position has been
+    /// archived, as the primary last reported. Standbys mark the WAL they receive as archived
+    /// without archiving it, so every standby that can be elected keeps the WAL from here on,
+    /// and a new primary archives the segments of earlier timelines from here on: a failover
+    /// leaves no gap in the archive. `None` when the primary does not archive that way.
+    #[serde(default)]
+    pub archived: Option<Lsn>,
 }
 
 /// The upstream of a standby cluster, typically the primary of another pg_synod cluster in
@@ -932,6 +947,12 @@ impl ClusterState {
                         *known = Some(lsn);
                     }
                 }
+            }
+            Command::ReportArchived { node, upto } => {
+                if self.primary() != Some(node) || self.transition.is_some() {
+                    return Err(ApplyError::NotPrimary(node));
+                }
+                self.archived = upto;
             }
             Command::SetFailoverPaused { paused } => {
                 if self.cluster_id.is_none() {

@@ -70,8 +70,9 @@ as_pg() {
     local n=$1 extra=()
     shift
     [ -f "$WORK/env$n" ] && read -ra extra <"$WORK/env$n"
-    ip netns exec "$NS-$n" setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --clear-groups \
-        env HOME="$WORK" "${extra[@]}" "$@"
+    # From a directory that user can enter: PostgreSQL 15's tools warn on stderr otherwise.
+    (cd "$WORK" && exec ip netns exec "$NS-$n" setpriv --reuid="$RUN_UID" --regid="$RUN_GID" \
+        --clear-groups env HOME="$WORK" "${extra[@]}" "$@")
 }
 
 # faketime N [wall]: member N's clocks follow $WORK/faketimeN from its next start on, in
@@ -427,7 +428,7 @@ promoted_at() {
 # standbys confirmed it; a failed or timed-out commit goes to unknown: it may or may not
 # have happened, so either outcome is allowed.
 start_writer() {
-    q 1 "CREATE TABLE IF NOT EXISTS t(id bigint PRIMARY KEY, at timestamptz DEFAULT now())" >/dev/null
+    q "$(primary_id)" "CREATE TABLE IF NOT EXISTS t(id bigint PRIMARY KEY, at timestamptz DEFAULT now())" >/dev/null
     : >"$WORK/acked"
     : >"$WORK/unknown"
     local hosts conninfo

@@ -194,7 +194,7 @@ bin/
 | 模块 | 内容 |
 |---|---|
 | `lib.rs` | `_PG_init`：要求通过 `shared_preload_libraries` 加载，注册设置、保留 `synod` 前缀、申请共享内存、安装隔离 hook、注册后台进程、执行安全启动 |
-| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`、`synod.http_cert_file`、`synod.http_key_file`、`synod.http_allow`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.auth_secret_file`、`synod.allow_insecure`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`；`synod.callback`、`synod.callback_timeout` |
+| `guc.rs` | `synod.node_id`、`synod.node_name`、`synod.group_name`、`synod.local_address`、`synod.replication_conninfo`、`synod.seeds`、`synod.database`、`synod.tick_interval`、`synod.lease_time`、`synod.failover_timeout`、`synod.member_weight`、`synod.zone`；`synod.http_address`、`synod.http_cert_file`、`synod.http_key_file`、`synod.http_allow`；`synod.tls_ca_file`、`synod.tls_cert_file`、`synod.tls_key_file`；`synod.auth_secret_file`、`synod.allow_insecure`；`synod.read_consistency`、`synod.read_wait_timeout`；`synod.failover_slots`；`synod.flow_control_lag`、`synod.flow_control_max_delay`；`synod.auto_reclone`、`synod.reclone_after`、`synod.clone_command`；`synod.callback`、`synod.callback_timeout` |
 | `worker.rs` | pg_synod 后台进程：在 ConsistentState 启动（备库上也运行），连接 `synod.database` 以执行 SQL；设置了 `synod.node_id` 时在 tokio 运行时上运行 Raft 节点（运行时线程屏蔽全部信号，不调用 PG），每个周期跑一次控制器循环 |
 | `control.rs` | 控制器循环：组装 `LocalObservation`，调用 `cluster::Controller`，执行动作（写 managed.conf 并 reload、promote、写任期标记、维护复制槽、隔离、关机、请求 rewind、提议命令）；managed.conf 写入后迟迟不生效时说明原因 |
 | `spi.rs` | 后台进程执行的 SQL。全部走只读 SPI：可写路径会分配事务 ID，在备库上直接报错，在主库上会让每个周期都产生一条提交并等待同步备库 |
@@ -219,7 +219,7 @@ bin/
 
 **自动重新入组。** 旧主库重启后由安全启动转为备库，WAL 分叉时自动 rewind，这些前面已经说明。剩下两种情况原来需要人工重新 clone，现在也自动完成：
 
-- 备库无法流复制：需要的 WAL 已被主库回收（promote 后补建槽之前，或槽因 `max_slot_wal_keep_size` 失效）。主库的控制器会删除失效的槽并重新创建。备库的控制器在复制配置已生效、没有进行中的主库更替、wal_receiver 连续停止超过 `synod.reclone_after`（默认 5 min）时（主库拒绝它所要的 WAL 时，wal_receiver 每隔几秒会短暂地进入流复制状态再失败；只有连续两个周期都在流复制才算恢复，否则这种备库永远不会被判定为卡住），写入 `pg_synod/needs_reclone`（内容为主库 conninfo）并关机。主库真的宕机时会先发生故障转移，更替期间不计时。这样的备库落后于主库，它的数据主库都有，丢弃是安全的。
+- 备库无法流复制：需要的 WAL 已被主库回收（promote 后补建槽之前，或槽因 `max_slot_wal_keep_size` 失效）。主库的控制器会删除失效的槽并重新创建。备库的控制器在复制配置已生效、没有进行中的主库更替、wal_receiver 停止、replay 也不前进超过 `synod.reclone_after`（默认 5 min）时（从归档恢复 WAL 时没有流复制，但 replay 在前进，不算卡住；主库拒绝它所要的 WAL 时，wal_receiver 每隔几秒会短暂地进入流复制状态再失败；只有连续两个周期都在流复制才算恢复，否则这种备库永远不会被判定为卡住），写入 `pg_synod/needs_reclone`（内容为主库 conninfo）并关机。主库真的宕机时会先发生故障转移，更替期间不计时。这样的备库落后于主库，它的数据主库都有，丢弃是安全的。
 - pg_rewind 失败（例如源库缺少所需的 WAL）。
 
 preflight 用 pg_basebackup 把主库数据复制到数据目录内部的 `pg_synod/reclone/`（保证与数据目录在同一文件系统），复制完整之前不动原数据，失败就丢弃半成品，下次再试。复制完成后逐项替换：PG 的数据（`base`、`global`、`pg_*` 目录、`PG_VERSION`、`backup_label` 等）用新的；本节点自己的文件保留，包括配置文件、`pg_synod/`（Raft 身份）、证书、日志目录，以及其他不属于数据布局的文件。被替换的旧数据先移到 `pg_synod/replaced/`，完成后删除。每一步都是一次 rename，中断后重跑会从停下的地方继续。不支持数据目录之外的表空间。`synod.auto_reclone = off` 关闭这两种自动处理。
@@ -444,6 +444,19 @@ psql -c "SELECT synod.bootstrap(upstream => 'host=10.0.0.1,10.0.0.2 port=5432 us
 
 实测（e2e `standby-cluster.sh`，集群 A：pg1、pg2、witness；集群 B：pg4、pg5、witness 8）：B 引导后健康，A 的写入到达 pg4 和 pg5；pg4 宕机后约 9 s 由 pg5 接任备用 leader，没有 promote，继续从 A 复制，pg4 恢复后跟随 pg5；A 的主库宕机、pg2 提升到新时间线后，B 的两个成员都跟上了新时间线，而且是通过 pg2 上早已存在的 `synod_ext_dr` 副本继续复制；B 的 pg5 以 `before` 一致读读到了 pg4 已收到的全部行；`synod promote-cluster` 后约 2 s B 选出可写的主库，数据完整，状态里不再有上游。
 
+**WAL 归档与备份。** 归档用 PostgreSQL 自己的设置：`archive_mode` 写在各成员的 postgresql.conf 里（改它需要重启，可以用滚动重启），`archive_command`、`restore_command` 用 `synod.set_setting` 下发成集群设置。pg_synod 负责的是故障转移前后归档不断档，以及从备份重建成员。
+
+- 断档从哪来：`archive_mode = on` 时只有主库归档，备库收到的段直接标成已归档（`archive_status/*.done`）。主库归档落后时（归档存储不可用、或者只是慢）宕机，它没来得及归档的段只在备库上有，而新主库不会再归档它们：归档从这里断开，基础备份加归档做 PITR 会停在断点之前。
+- 进度：主库每个周期看 `pg_wal/archive_status`，最老的 `.ready` 段的起点（没有就是正在写的段的起点）就是“这之前都归档了”的位置。它每前进一个段，主库就把它写进集群状态（`ReportArchived`）；`archive_mode` 不是 `on` 时写入空值。`synod status` 显示 `archive  archived up to ...`，`synod.cluster_status()` 有 `archived_lsn` 列。
+- 保留：有进度时，主库和每个可当选的备库都维护一个物理槽 `synod_archive`，推进到上报的位置（备库不超过自己的 replay）。所以备库保留着主库还没归档的 WAL，归档不可用多久就保留多久，与主库自己的行为一样，磁盘要按此预留。
+- 补归档：新主库 promote 之后、上报自己的进度之前，把祖先时间线上从上报位置到时间线切换点之间的完整段重新标成 `.ready`（`Action::Rearchive`），交给自己的 archiver；每条时间线只做一次，记在 `pg_synod/rearchived`。切换点所在的段由 PostgreSQL 自己以 `.partial` 归档；时间线不从段边界开始时，它的第一个段也不补（跟随过切换的备库只从切换点开始写了这个文件，内容与原主库的不同）。补归档的段可能有一部分旧主库其实已经归档了（最后一次上报之后），所以 `archive_command` 遇到内容相同的已有文件要返回成功，这也是 PostgreSQL 文档的建议；pgBackRest、WAL-G 都是这样。补归档时如果某个段已经不在 pg_wal 里（例如这个节点不是 Online 的 voter），日志会给出警告。
+- `archive_mode = always` 时每个成员都归档自己收到的 WAL，不存在这个问题，pg_synod 不做上面这些。
+- 从备库恢复：设置了 `restore_command` 的备库，主库已经回收它要的 WAL 时会从归档取。这时 wal_receiver 没有流复制，但 replay 在前进，不算卡住，不会触发重新 clone。
+- 从备份重建：`synod.clone_command` 设置一个恢复备份的 shell 命令，`%p` 是要恢复到的目录（也在 `$PGDATA` 里），例如 `pgbackrest --stanza=main restore --pg1-path=%p`、`wal-g backup-fetch %p LATEST`。设置后，preflight 重新 clone 时先用它把备份恢复到 `pg_synod/reclone/`，失败再退回 pg_basebackup；恢复出的 `recovery.signal` 会被丢弃（否则会在归档的末尾 promote），换成 `standby.signal`。节点自己的 managed.conf 保留着集群设置里的 `restore_command` 和指向主库的 `primary_conninfo`，所以它先从归档追到最新，再接上流复制。大库从备份恢复不占主库的带宽和 I/O。
+- 新成员同样可以从备份创建：`synod clone --clone-command '<命令>' --target <地址>`。这时不再从主库复制，也不建槽（成员 join 后主库会建）；managed.conf 只保留集群设置，给了 `--target` 时取集群当前的，否则取备份里的，服务器在控制器运行之前就有 `restore_command`。`restore_command` 哪里都没有设置时 clone 会警告。
+
+实测（e2e `archive.sh`，三个数据成员 + witness，`max_wal_size = 32MB`）：做一个不含 WAL 的基础备份；归档不可用期间主库写了 6000 行、切换了 6 个段并做 checkpoint，备库也做 restartpoint；主库崩溃后新主库把旧时间线上未归档的段交给 archiver，归档恢复后全部归档完成。用基础备份加归档恢复出的实例有全部 8000 行。随后旧主库按 `synod.clone_command` 从这个备份重新 clone，从归档追到新时间线并恢复流复制；新成员 pg4 用 `synod clone --clone-command` 从同一备份创建，join 后同样追上，数据完整。不做补归档时，恢复出的实例停在归档断开的地方。
+
 **待重启设置与滚动重启。** 需要重启才能生效的设置（例如 `max_connections`、`shared_buffers`）下发后，每个成员在心跳里带上自己 `pg_settings.pending_restart` 为真的设置名：`synod status` 在成员表下列出“pg2 needs a restart for: max_connections”，`synod.members()` 有 `pending_restart` 列。这只是提示，不算健康问题。
 
 `SELECT synod.restart()`（或 `synod restart`，会等到全部完成）逐个重启有待生效设置的成员（`synod.restart(pending_only => false)` 重启全部数据成员），返回顺序，例如 `restarting pg2, then pg3, then pg1`；`synod.cancel_restart()` 停止，正在重启的那个仍会完成。
@@ -523,6 +536,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `flow-control.sh` | 备库回放落后时限流，滞后保持有界 |
 | `tls.sh` | 组通信 mTLS 下的组建、故障转移、`synod` 用管理员证书访问，明文访问被拒 |
 | `http-security.sh` | HTTP 端点只走 HTTPS（成员和 witness），白名单外的客户端得不到回答；`clone --target` 指向备库时仍从主库复制，WAL 预留在主库上 |
+| `archive.sh` | 归档不可用时主库宕机：备库保留未归档的 WAL，新主库补归档，基础备份加归档恢复出全部数据；成员按 `synod.clone_command` 从备份重新 clone，新成员用 `synod clone --clone-command` 从备份创建，都从归档追上 |
 | `auth.sh` | 集群密钥下的组建、克隆带上密钥文件、无密钥或错误密钥被拒、不安全监听被拒、在线轮换后故障转移 |
 
 `lib.sh` 提供公共函数。端口从 `E2E_PORT_BASE`（默认 25400）起分配，测试依次运行。失败的测试保留工作目录（`E2E_KEEP=1` 时通过的也保留），并在失败步骤前后打印各节点日志的末尾。CI 的 `postgres` job 在 `make pg-check` 之后对同一版本执行 `make e2e`，失败时把工作目录作为 artifact 上传。
@@ -546,6 +560,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 | `clock-very-slow-primary.sh` | 主库时钟只有 0.3 倍速，远超允许的漂移：它在新主库 promote 后又以主库身份维持了约 1.5 s。这在设计的保证范围之外，测试只报告时长；即便如此已确认的写入也不丢，因为提交需要同步备库确认，而同步备库已经跟随新主库 |
 | `clock-jump.sh` | 备库的墙上时钟跳快 10 分钟：它的集群密钥证明超出 2 分钟的允许偏差，4 s 内掉出组通信，主库照常写入；时钟恢复后自动回来，Raft leader 和主库都不变 |
 | `disk-full.sh` | 主库的 WAL 文件系统写满后崩溃，约 3 s 由备库接任；释放空间后旧主库以备库身份回来 |
+| `archive-full.sh` | 归档所在的文件系统写满，主库在持续写入中切换了 16 个段、各成员做了 checkpoint，然后主库被隔开：新主库把旧时间线上未归档的段交给 archiver，空间释放后全部归档；基础备份加归档恢复出全部已确认写入 |
 | `nemesis.sh` | 随机故障长跑（`FAULT_DURATION` 默认 300 s，`FAULT_SEED` 复现）：隔离、切断链路、丢包、冻结、崩溃轮流出现，每次 5 到 20 s，之间恢复 5 到 15 s。一次运行 14 轮故障、20312 条已确认写入，没有丢失，所有成员一致 |
 
 故障测试发现并修复了 rewind 后卡死的问题：旧主库在持续写入时被 rewind，复制过来的 WAL 不够让它达到一致状态，必须从新主库接收 WAL；但它的 managed.conf 还是当主库时的（没有 `primary_conninfo`），而 pg_synod worker 要等到一致状态才启动，于是节点永远停在“等待 WAL”。现在控制器在请求 rewind、关机之前先把跟随新主库的配置写好（preflight 保留 `pg_synod/` 目录），rewind 后服务器能直接流复制到一致状态，worker 随后接管。e2e 没有遇到，是因为那里 rewind 时没有持续写入。
@@ -554,7 +569,7 @@ make e2e PG=pg17      # tests/e2e 下的端到端测试，E2E="failover tls" 只
 
 在 PG15 到 18 上补跑故障测试时又发现：被隔开的主库隔离自己、关机时，pg_synod worker 要先关闭 Raft 节点，而 gRPC 服务端的优雅关闭会等所有连接结束；被分区隔开的对端收不到 GOAWAY，连接永远不会结束，于是 worker 不退出，PostgreSQL 一直停在“正在关闭”。现在服务端的优雅关闭最多等 2 s，之后直接关闭连接；worker 关闭 Raft 节点的总时间也限制在 15 s（redb 每次写入都已持久化，提前退出是安全的）。
 
-版本覆盖：在 Linux（AlmaLinux 10）上，PG15、16、17、18 的 `make pg-check`（clippy、16 个 pg_test、extension-check）和全部 e2e 场景都通过；故障测试在 PG16、17、18 上全部通过。PG15 上两个需要伪造单调时钟的场景（`clock-slow-primary`、`clock-very-slow-primary`）会被跳过：在 libfaketime 下，即使速率设为 1.0，PG15 的主库被隔开后也不会隔离自己，而同样的场景在 16 到 18 上通过，PG15 不用 libfaketime 时（`partition-primary`、`nemesis`）也正常隔离，所以这是 libfaketime 与 PG15 的组合问题，原因没有查明；只伪造墙上时钟的 `clock-jump` 在 PG15 上正常。
+版本覆盖：在 Linux（AlmaLinux 10）上，PG15、16、17、18 的 `make pg-check`（clippy、17 个 pg_test、extension-check）和全部 16 个 e2e 场景都通过；11 个故障场景在 PG16、17、18 上全部通过。PG15 上两个需要伪造单调时钟的场景（`clock-slow-primary`、`clock-very-slow-primary`）会被跳过：在 libfaketime 下，即使速率设为 1.0，PG15 的主库被隔开后也不会隔离自己，而同样的场景在 16 到 18 上通过，PG15 不用 libfaketime 时（`partition-primary`、`nemesis`）也正常隔离，所以这是 libfaketime 与 PG15 的组合问题，原因没有查明；只伪造墙上时钟的 `clock-jump` 在 PG15 上正常。
 
 e2e 的 auth 场景还暴露了一个时机相关的问题：主库被立即杀掉时，备库可能只收到一条 WAL 记录的前半段（实测两个备库都停在 0/4002000 的页边界上）。胜者在 promote 之前要等 replay 追上收到的位置，而那半条记录永远补不齐，于是一直不 promote；30 s 后新的任期接替，新胜者又卡在同样的地方。现在 pg_synod 观察 replay 是否在推进：wal_receiver 已停止、replay 位置 2 s 没有变化时（`replay_stalled`），剩下的部分视为不完整的尾部，直接 promote，PostgreSQL 在结束恢复时会丢弃它。
 
@@ -662,6 +677,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式、待重启设置与滚动重启、synod 管理命令、备用集群（跨地域容灾） |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式、待重启设置与滚动重启、synod 管理命令、备用集群（跨地域容灾）、WAL 归档跨故障转移不断档、从备份重建成员 |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

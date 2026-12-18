@@ -13,7 +13,8 @@
 //! A standby that could not stream for too long (the WAL it needs is gone) leaves
 //! `pg_synod/needs_reclone` instead, and a failed pg_rewind falls back to the same when
 //! `synod.auto_reclone` is on: the data directory is copied afresh from the source with
-//! pg_basebackup. See [`reclone`] for how the old data stays intact until the copy is whole.
+//! pg_basebackup, or restored from a backup with `synod.clone_command` when that is set. See
+//! [`reclone`] for how the old data stays intact until the copy is whole.
 
 use std::fs;
 use std::io;
@@ -41,8 +42,49 @@ const RECLONE_REPLACED: &str = "pg_synod/replaced";
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
     NothingToDo,
-    Rewound { source: String },
-    Recloned { source: String },
+    Rewound {
+        source: String,
+    },
+    /// Copied afresh: from the source, or from a backup with the clone command.
+    Recloned {
+        source: String,
+        from_backup: bool,
+    },
+}
+
+/// Runs a clone command (`synod.clone_command`, `synod clone --clone-command`) that restores
+/// a backup into `dir`: `%p` stands for the directory, shell-quoted, and `%%` for `%`; the
+/// directory is also in `$PGDATA`.
+pub fn run_clone_command(command: &str, dir: &Path) -> Result<(), String> {
+    let quoted = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
+    let mut expanded = String::with_capacity(command.len());
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match (c, chars.clone().next()) {
+            ('%', Some('p')) => {
+                chars.next();
+                expanded.push_str(&quoted);
+            }
+            ('%', Some('%')) => {
+                chars.next();
+                expanded.push('%');
+            }
+            _ => expanded.push(c),
+        }
+    }
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&expanded)
+        .env("PGDATA", dir)
+        .status()
+        .map_err(|e| format!("running the clone command: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the clone command {expanded:?} failed with {status}"
+        ))
+    }
 }
 
 pub struct Options {
@@ -51,6 +93,8 @@ pub struct Options {
     pub pg_basebackup: PathBuf,
     /// Whether a failed pg_rewind falls back to copying the data afresh.
     pub auto_reclone: bool,
+    /// `synod.clone_command`: restores a backup into `%p`, tried before pg_basebackup.
+    pub clone_command: Option<String>,
 }
 
 pub fn run(options: &Options) -> Result<Outcome, String> {
@@ -113,7 +157,11 @@ pub fn run(options: &Options) -> Result<Outcome, String> {
 
 /// Copies the data directory afresh from the source in `pg_synod/needs_reclone`.
 ///
-/// pg_basebackup writes the copy into `pg_synod/reclone`, inside the data directory so that
+/// With `synod.clone_command`, a backup is restored first; if that fails, pg_basebackup copies
+/// from the source instead. The restored copy catches up through `restore_command`, which
+/// this node's managed.conf keeps from the cluster settings.
+///
+/// The copy goes into `pg_synod/reclone`, inside the data directory so that
 /// every later step is a rename on one filesystem. Until the copy is whole nothing else
 /// changes; a failed or interrupted copy is thrown away and the old data stays. Then the copy
 /// moves into place one top-level entry at a time: PostgreSQL's data (`base`, `global`, the
@@ -136,20 +184,44 @@ fn reclone(options: &Options) -> Result<Outcome, String> {
         if work.exists() {
             fs::remove_dir_all(&work).map_err(|e| format!("removing a partial copy: {e}"))?;
         }
-        let status = Command::new(&options.pg_basebackup)
-            .arg(format!("--pgdata={}", work.display()))
-            .arg(format!("--dbname={source}"))
-            .args(["--wal-method=stream", "--checkpoint=fast", "--no-password"])
-            .status()
-            .map_err(|e| format!("running {}: {e}", options.pg_basebackup.display()))?;
-        if !status.success() {
-            let _ = fs::remove_dir_all(&work);
-            return Err(format!(
-                "pg_basebackup failed with {status}; the data directory is unchanged, retry later"
-            ));
+        let from_backup = match &options.clone_command {
+            Some(command) => {
+                let restored = fs::DirBuilder::new()
+                    .recursive(true)
+                    .create(&work)
+                    .map_err(|e| format!("creating {}: {e}", work.display()))
+                    .and_then(|()| run_clone_command(command, &work));
+                match restored {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("synod preflight: {e}; copying with pg_basebackup instead");
+                        fs::remove_dir_all(&work)
+                            .map_err(|e| format!("removing a partial copy: {e}"))?;
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        if !from_backup {
+            let status = Command::new(&options.pg_basebackup)
+                .arg(format!("--pgdata={}", work.display()))
+                .arg(format!("--dbname={source}"))
+                .args(["--wal-method=stream", "--checkpoint=fast", "--no-password"])
+                .status()
+                .map_err(|e| format!("running {}: {e}", options.pg_basebackup.display()))?;
+            if !status.success() {
+                let _ = fs::remove_dir_all(&work);
+                return Err(format!(
+                    "pg_basebackup failed with {status}; the data directory is unchanged, retry later"
+                ));
+            }
         }
-        write_marker(&complete, "").map_err(|e| format!("marking the copy complete: {e}"))?;
+        let method = if from_backup { "backup" } else { "" };
+        write_marker(&complete, method).map_err(|e| format!("marking the copy complete: {e}"))?;
     }
+    // An interrupted run finds how the copy was made in its marker.
+    let from_backup = fs::read_to_string(&complete).is_ok_and(|m| m.trim() == "backup");
 
     let replaced = pgdata.join(RECLONE_REPLACED);
     fs::create_dir_all(&replaced).map_err(|e| e.to_string())?;
@@ -160,7 +232,13 @@ fn reclone(options: &Options) -> Result<Outcome, String> {
         let from = entry.path();
         let to = pgdata.join(&name);
         let name = name.to_string_lossy();
-        if from_copy(&name, from.is_dir()) || !to.exists() {
+        if DISCARDED.contains(&&*name) {
+            if from.is_dir() {
+                fs::remove_dir_all(&from).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&from).map_err(|e| e.to_string())?;
+            }
+        } else if from_copy(&name, from.is_dir()) || !to.exists() {
             if to.exists() {
                 fs::rename(&to, replaced.join(&*name))
                     .map_err(|e| format!("moving out {name}: {e}"))?;
@@ -187,8 +265,21 @@ fn reclone(options: &Options) -> Result<Outcome, String> {
     fs::remove_file(&complete)
         .or_else(ignore_missing)
         .map_err(|e| e.to_string())?;
-    Ok(Outcome::Recloned { source })
+    Ok(Outcome::Recloned {
+        source,
+        from_backup,
+    })
 }
+
+/// Top-level entries of a copy that never move into place: a restored backup can bring a
+/// `recovery.signal`, which would promote the node at the end of the archive, and a server's
+/// lock files.
+const DISCARDED: [&str; 4] = [
+    "recovery.signal",
+    "standby.signal",
+    "postmaster.pid",
+    "postmaster.opts",
+];
 
 /// Whether a top-level entry of a fresh copy replaces this node's own: PostgreSQL's data does,
 /// this node's files do not.
@@ -311,6 +402,7 @@ mod tests {
             pg_rewind: "/nonexistent".into(),
             pg_basebackup: "/nonexistent".into(),
             auto_reclone: true,
+            clone_command: None,
         };
         assert_eq!(run(&options), Ok(Outcome::NothingToDo));
     }
@@ -324,6 +416,7 @@ mod tests {
             pg_rewind: fake_rewind(root.path(), 0),
             pg_basebackup: "/nonexistent".into(),
             auto_reclone: false,
+            clone_command: None,
         };
 
         let outcome = run(&options).unwrap();
@@ -361,6 +454,7 @@ mod tests {
             pg_rewind: fake_rewind(root.path(), 1),
             pg_basebackup: "/nonexistent".into(),
             auto_reclone: false,
+            clone_command: None,
         };
         assert!(run(&failing).is_err());
         assert_eq!(
@@ -377,6 +471,7 @@ mod tests {
             pg_rewind: fake_rewind(root.path(), 0),
             pg_basebackup: "/nonexistent".into(),
             auto_reclone: false,
+            clone_command: None,
         };
         assert!(matches!(run(&working), Ok(Outcome::Rewound { .. })));
         assert_eq!(
@@ -427,6 +522,7 @@ mod tests {
             pg_rewind: fake_rewind(root, 1),
             pg_basebackup: fake_basebackup(root, basebackup_exit),
             auto_reclone: true,
+            clone_command: None,
         }
     }
 
@@ -465,12 +561,55 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Recloned {
-                source: "host=primary".into()
+                source: "host=primary".into(),
+                from_backup: false,
             }
         );
         let args = fs::read_to_string(root.path().join("basebackup-args")).unwrap();
         assert!(args.contains("--dbname=host=primary"), "{args}");
         assert!(args.contains("--wal-method=stream"), "{args}");
+        assert_recloned(&pgdata);
+    }
+
+    #[test]
+    fn reclones_from_a_backup_with_the_clone_command() {
+        let root = tempfile::tempdir().unwrap();
+        let pgdata = stale_standby(root.path());
+        // A backup laid out like a copy, restored with a stray recovery.signal.
+        let backup = root.path().join("backup");
+        Command::new(fake_basebackup(root.path(), 0))
+            .arg(format!("--pgdata={}", backup.display()))
+            .status()
+            .unwrap();
+        fs::remove_file(root.path().join("basebackup-args")).unwrap();
+        let mut options = reclone_options(root.path(), &pgdata, 0);
+        options.pg_basebackup = "/nonexistent".into();
+        options.clone_command = Some(format!(
+            "cp -R {}/. %p && touch \"$PGDATA/recovery.signal\"",
+            backup.display()
+        ));
+        assert_eq!(
+            run(&options).unwrap(),
+            Outcome::Recloned {
+                source: "host=primary".into(),
+                from_backup: true,
+            }
+        );
+        assert_recloned(&pgdata);
+        assert!(!pgdata.join("recovery.signal").exists());
+
+        // A failed restore falls back to pg_basebackup.
+        fs::write(pgdata.join(RECLONE_MARKER), "host=primary\n").unwrap();
+        let mut options = reclone_options(root.path(), &pgdata, 0);
+        options.clone_command = Some("exit 1".into());
+        assert_eq!(
+            run(&options).unwrap(),
+            Outcome::Recloned {
+                source: "host=primary".into(),
+                from_backup: false,
+            }
+        );
+        assert!(root.path().join("basebackup-args").exists());
         assert_recloned(&pgdata);
     }
 
@@ -533,7 +672,8 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Recloned {
-                source: "host=primary".into()
+                source: "host=primary".into(),
+                from_backup: false,
             }
         );
         assert_recloned(&pgdata);

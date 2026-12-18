@@ -405,11 +405,15 @@ impl World {
             timeline_history: Vec::new(),
             replication,
             stale_logical_slots: Default::default(),
-            not_streaming_for: std::time::Duration::ZERO,
+            no_progress_for: std::time::Duration::ZERO,
             rejected_settings: Default::default(),
             restarted_for: None,
             replay_stalled: false,
             slot_positions: Default::default(),
+            archive_mode: Default::default(),
+            unarchived_from: None,
+            rearchived: None,
+            wal_segment_size: 16 << 20,
         };
         for action in self.controllers[p].plan(&self.brain, &obs) {
             match action {

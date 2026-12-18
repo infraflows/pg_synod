@@ -64,11 +64,15 @@ fn observation(in_recovery: bool) -> LocalObservation {
         timeline_history: Vec::new(),
         replication: BTreeMap::new(),
         stale_logical_slots: BTreeSet::new(),
-        not_streaming_for: Duration::ZERO,
+        no_progress_for: Duration::ZERO,
         rejected_settings: BTreeSet::new(),
         restarted_for: None,
         replay_stalled: false,
         slot_positions: BTreeMap::new(),
+        archive_mode: Default::default(),
+        unarchived_from: None,
+        rearchived: None,
+        wal_segment_size: 16 << 20,
     }
 }
 

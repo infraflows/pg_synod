@@ -117,5 +117,6 @@
   "upstream": null,
   "external_slots": {
     "dr": null
-  }
+  },
+  "archived": 33554432
 }

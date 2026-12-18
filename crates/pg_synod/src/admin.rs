@@ -541,6 +541,7 @@ fn cluster_status() -> TableIterator<
         name!(restart_current, Option<String>),
         name!(restart_remaining, Option<Vec<String>>),
         name!(upstream, Option<String>),
+        name!(archived_lsn, Option<String>),
     ),
 > {
     let s = status();
@@ -594,6 +595,7 @@ fn cluster_status() -> TableIterator<
         restart_current,
         restart_remaining,
         s.upstream.map(|u| u.conninfo),
+        s.archived_lsn.map(|lsn| cluster::Lsn(lsn).to_string()),
     ))
 }
 

@@ -55,7 +55,8 @@ CREATE  FUNCTION "cluster_status"() RETURNS TABLE (
 	"failover_paused" bool,  /* bool */
 	"restart_current" TEXT,  /* Option < String > */
 	"restart_remaining" TEXT[],  /* :: std :: option :: Option < Vec < String > > */
-	"upstream" TEXT  /* Option < String > */
+	"upstream" TEXT,  /* Option < String > */
+	"archived_lsn" TEXT  /* Option < String > */
 )
 STRICT
 LANGUAGE c /* Rust */
@@ -345,7 +346,7 @@ VOLATILE PARALLEL RESTRICTED LANGUAGE c AS 'MODULE_PATHNAME', 'wait_for_primary_
 /* </end connected objects> */
 
 /* <begin connected objects> */
--- crates/pg_synod/src/admin.rs:603
+-- crates/pg_synod/src/admin.rs:605
 -- finalize
 
 GRANT USAGE ON SCHEMA synod TO PUBLIC;

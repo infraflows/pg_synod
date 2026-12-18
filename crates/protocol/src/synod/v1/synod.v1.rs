@@ -259,6 +259,10 @@ pub struct GetStatusResponse {
     /// restart_lsn, 0 before the first report.
     #[prost(map="string, uint64", tag="13")]
     pub external_slots: ::std::collections::HashMap<::prost::alloc::string::String, u64>,
+    /// WAL archiving with archive_mode = on: every segment before this position is archived,
+    /// as the primary last reported. Unset when the primary does not archive that way.
+    #[prost(uint64, optional, tag="14")]
+    pub archived_lsn: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RestartStatus {

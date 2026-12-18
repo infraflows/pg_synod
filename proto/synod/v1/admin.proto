@@ -91,6 +91,9 @@ message GetStatusResponse {
   // Slots kept for external consumers: slot name and the primary's latest reported
   // restart_lsn, 0 before the first report.
   map<string, uint64> external_slots = 13;
+  // WAL archiving with archive_mode = on: every segment before this position is archived,
+  // as the primary last reported. Unset when the primary does not archive that way.
+  optional uint64 archived_lsn = 14;
 }
 
 message RestartStatus {

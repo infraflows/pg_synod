@@ -27,6 +27,10 @@ pub static FLOW_CONTROL_MAX_DELAY_MS: GucSetting<i32> = GucSetting::<i32>::new(1
 /// Whether a standby that cannot stream for synod.reclone_after copies its data afresh.
 pub static AUTO_RECLONE: GucSetting<bool> = GucSetting::<bool>::new(true);
 
+/// Shell command that restores a backup into `%p` when a standby is copied afresh; read by
+/// `synod preflight`, registered so the server accepts it.
+pub static CLONE_COMMAND: GucSetting<Option<CString>> = GucSetting::<Option<CString>>::new(None);
+
 /// How long a standby may fail to stream before it is copied afresh, in milliseconds.
 pub static RECLONE_AFTER_MS: GucSetting<i32> = GucSetting::<i32>::new(300_000);
 
@@ -298,14 +302,22 @@ pub fn register() {
     GucRegistry::define_bool_guc(
         c"synod.auto_reclone",
         c"Copies a standby's data directory afresh when it cannot stream from the primary.",
-        c"After synod.reclone_after without streaming while the cluster has a settled primary (typically the WAL it needs is gone), the standby shuts down and synod preflight copies the data from the primary, keeping this node's configuration and identity. synod preflight also falls back to this when pg_rewind fails.",
+        c"After synod.reclone_after without streaming or replaying while the cluster has a settled primary (typically the WAL it needs is gone), the standby shuts down and synod preflight copies the data from the primary, keeping this node's configuration and identity. synod preflight also falls back to this when pg_rewind fails.",
         &AUTO_RECLONE,
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
+    GucRegistry::define_string_guc(
+        c"synod.clone_command",
+        c"Shell command that restores a backup when synod preflight copies this node afresh.",
+        c"%p is the directory to restore into (also $PGDATA), %% a percent sign; for example pgbackrest --stanza=main restore --pg1-path=%p. The copy catches up from the archive through restore_command. If the command fails, synod preflight copies from the primary with pg_basebackup.",
+        &CLONE_COMMAND,
         GucContext::Sighup,
         GucFlags::default(),
     );
     GucRegistry::define_int_guc(
         c"synod.reclone_after",
-        c"How long a standby may fail to stream before synod.auto_reclone copies it afresh.",
+        c"How long a standby may make no progress before synod.auto_reclone copies it afresh.",
         c"",
         &RECLONE_AFTER_MS,
         10_000,

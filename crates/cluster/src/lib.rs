@@ -24,7 +24,9 @@ pub mod state;
 pub mod sync;
 pub mod types;
 
-pub use controller::{Action, Controller, LocalObservation, ManagedConf, WalReceiver};
+pub use controller::{
+    Action, ArchiveMode, Controller, LocalObservation, ManagedConf, WalReceiver, WalSegments,
+};
 pub use election::{BlockReason, CoverageGap, Decision, decide};
 pub use member::{AdminState, Member, Role};
 pub use state::{

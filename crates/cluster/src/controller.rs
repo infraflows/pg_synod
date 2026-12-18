@@ -12,7 +12,7 @@ use crate::member::{AdminState, Member, Role};
 use crate::render;
 use crate::state::{ClusterState, Command, Phase, TimelineSwitch, Transition};
 use crate::sync::SyncState;
-use crate::types::{Lsn, NodeId, WalPosition};
+use crate::types::{Lsn, NodeId, TimelineId, WalPosition};
 
 /// Settings owned exclusively by the controller, written to `$PGDATA/pg_synod/managed.conf`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -128,6 +128,25 @@ impl ManagedConf {
     }
 }
 
+/// The server's `archive_mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArchiveMode {
+    #[default]
+    Off,
+    /// Only the primary archives; standbys mark the WAL they receive as archived.
+    On,
+    /// Every server archives what it has: nothing for pg_synod to do.
+    Always,
+}
+
+/// Complete WAL segments of one timeline, `[from, to)`, both on segment boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalSegments {
+    pub timeline: TimelineId,
+    pub from: Lsn,
+    pub to: Lsn,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WalReceiver {
     Stopped,
@@ -167,9 +186,10 @@ pub struct LocalObservation {
     /// when this node was a primary; they would block synchronizing the primary's slots of the
     /// same names and hold back the primary's vacuum through hot_standby_feedback.
     pub stale_logical_slots: BTreeSet<String>,
-    /// How long the wal_receiver has not been streaming: since it last was, or since the
-    /// embedder started observing.
-    pub not_streaming_for: Duration,
+    /// How long this standby has made no progress: since the wal_receiver last streamed or
+    /// replay last moved (as when restoring WAL from an archive), or since the embedder
+    /// started observing.
+    pub no_progress_for: Duration,
     /// Cluster-wide settings this server rejects (unknown name, or a value it cannot parse);
     /// they are left out of managed.conf here.
     pub rejected_settings: BTreeSet<String>,
@@ -179,8 +199,18 @@ pub struct LocalObservation {
     /// between it and `position` is the incomplete tail of a record that will never arrive,
     /// as when the primary died mid-record.
     pub replay_stalled: bool,
-    /// restart_lsn of the local physical slots kept for external consumers, by slot name.
+    /// restart_lsn of the local physical slots kept for external consumers and for the
+    /// archive, by slot name.
     pub slot_positions: BTreeMap<String, Lsn>,
+    pub archive_mode: ArchiveMode,
+    /// A server that archives: the start of the oldest WAL segment it has not archived yet,
+    /// or of the segment being written when it is up to date.
+    pub unarchived_from: Option<Lsn>,
+    /// The timeline whose ancestors' segments this node last handed to its archiver (see
+    /// [`Action::Rearchive`]), from its marker file.
+    pub rearchived: Option<TimelineId>,
+    /// The server's `wal_segment_size`, in bytes.
+    pub wal_segment_size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +227,13 @@ pub enum Action {
     DropLogicalSlots(BTreeSet<String>),
     /// Move these physical slots forward to the given positions (never past replay).
     AdvanceSlots(BTreeMap<String, Lsn>),
+    /// A new primary archives what its predecessor may not have: these segments of earlier
+    /// timelines, which it received as a standby and marked archived, go back to its archiver
+    /// (archive status `.done` becomes `.ready`). Then `timeline` is recorded as handled.
+    Rearchive {
+        timeline: TimelineId,
+        segments: Vec<WalSegments>,
+    },
     /// Terminate all client sessions and refuse new connections.
     Fence,
     /// Shut down the postmaster. Safe boot makes it come back as a standby.
@@ -460,6 +497,7 @@ impl Controller {
             .last()
             .is_some_and(|s| s.to == obs.position.timeline);
         if has_history {
+            actions.extend(self.rearchive(state, obs));
             actions.push(Action::Propose(Command::Promoted {
                 term: t.term,
                 node: self.me,
@@ -481,6 +519,14 @@ impl Controller {
         }
 
         let mut actions = vec![Action::ReconcileSlots(self.peer_slots(state))];
+        if self.rearchive_pending(state, obs) {
+            // Until the earlier timelines' segments are back with the archiver, this node's
+            // own progress would claim them archived.
+            actions.extend(self.rearchive(state, obs));
+        } else {
+            actions.extend(self.archive_report(state, obs));
+        }
+        actions.extend(advance_archive_slot(state, obs, Lsn(u64::MAX)));
         // The external consumers' progress, for the standbys' copies of their slots.
         let moved: BTreeMap<String, Lsn> = state
             .external_slots
@@ -625,7 +671,7 @@ impl Controller {
             state.transition.is_none()
                 && obs.in_recovery
                 && obs.wal_receiver == WalReceiver::Stopped
-                && obs.not_streaming_for >= after
+                && obs.no_progress_for >= after
         })
     }
 
@@ -643,7 +689,67 @@ impl Controller {
                     .keys()
                     .map(|n| render::external_slot_name(n)),
             )
+            .chain(state.archived.map(|_| render::ARCHIVE_SLOT.to_owned()))
             .collect()
+    }
+
+    /// Whether this primary still has to hand earlier timelines' segments to its archiver.
+    fn rearchive_pending(&self, state: &ClusterState, obs: &LocalObservation) -> bool {
+        state.archived.is_some()
+            && obs.archive_mode == ArchiveMode::On
+            && !obs.in_recovery
+            && obs.rearchived != Some(obs.position.timeline)
+    }
+
+    /// The segments of earlier timelines a new primary archives: on each timeline it
+    /// descends from, every complete segment from the last reported archiving position up to
+    /// the switch to the next timeline. A timeline's first segment is left out unless the
+    /// timeline starts on a boundary: a standby that followed the switch wrote that file only
+    /// from the switch on. Its last, partial segment is PostgreSQL's to archive, as `.partial`.
+    fn rearchive(&self, state: &ClusterState, obs: &LocalObservation) -> Option<Action> {
+        if !self.rearchive_pending(state, obs) {
+            return None;
+        }
+        let archived = state.archived?;
+        let timeline = obs.position.timeline;
+        // The history file of the current timeline names the ancestors; wait for it.
+        if timeline.0 > 1 && obs.timeline_history.last().map(|s| s.to) != Some(timeline) {
+            return None;
+        }
+        let size = obs.wal_segment_size.max(1);
+        let mut begins = Lsn(0);
+        let segments = obs
+            .timeline_history
+            .iter()
+            .filter_map(|switch| {
+                let begin = std::mem::replace(&mut begins, switch.at);
+                let from = Lsn(archived.0.max(begin.0).div_ceil(size) * size);
+                let to = Lsn(switch.at.0 / size * size);
+                (from < to).then_some(WalSegments {
+                    timeline: switch.from,
+                    from,
+                    to,
+                })
+            })
+            .collect();
+        Some(Action::Rearchive { timeline, segments })
+    }
+
+    /// The primary reports its archiving progress as it moves on by a segment, and that it
+    /// stopped archiving with `archive_mode = on`.
+    fn archive_report(&self, state: &ClusterState, obs: &LocalObservation) -> Option<Action> {
+        let upto = match obs.archive_mode {
+            ArchiveMode::On => Some(obs.unarchived_from?),
+            ArchiveMode::Off | ArchiveMode::Always => None,
+        };
+        let moved = match (upto, state.archived) {
+            (Some(now), Some(known)) => now > known,
+            (now, known) => now != known,
+        };
+        moved.then_some(Action::Propose(Command::ReportArchived {
+            node: self.me,
+            upto,
+        }))
     }
 
     /// A standby that can be elected keeps copies of the external slots, moved up to the
@@ -655,15 +761,16 @@ impl Controller {
         me: &Member,
         obs: &LocalObservation,
     ) -> Vec<Action> {
-        if state.external_slots.is_empty() || !is_candidate(me) {
+        if (state.external_slots.is_empty() && state.archived.is_none()) || !is_candidate(me) {
             return Vec::new();
         }
         let names: BTreeSet<String> = state
             .external_slots
             .keys()
             .map(|n| render::external_slot_name(n))
+            .chain(state.archived.map(|_| render::ARCHIVE_SLOT.to_owned()))
             .collect();
-        let advance: BTreeMap<String, Lsn> = state
+        let mut advance: BTreeMap<String, Lsn> = state
             .external_slots
             .iter()
             .filter_map(|(name, reported)| {
@@ -673,6 +780,11 @@ impl Controller {
                 (target.0 >= here.0 + EXTERNAL_SLOT_REPORT_STEP).then_some((slot, target))
             })
             .collect();
+        if let Some(Action::AdvanceSlots(archive)) =
+            advance_archive_slot(state, obs, obs.replay_lsn)
+        {
+            advance.extend(archive);
+        }
         let mut actions = vec![Action::ReconcileSlots(names)];
         if !advance.is_empty() {
             actions.push(Action::AdvanceSlots(advance));
@@ -725,10 +837,24 @@ fn standby_slots_to_wait_for(
     }
 }
 
-/// Whether the member can be elected primary.
 /// How far an external consumer must move on before the primary reports it: one WAL segment.
 const EXTERNAL_SLOT_REPORT_STEP: u64 = 16 << 20;
 
+/// Moves the archive slot up to the reported archiving position, but not past `limit`, once
+/// that is a segment ahead: the slot keeps what is not archived yet, and no more.
+fn advance_archive_slot(
+    state: &ClusterState,
+    obs: &LocalObservation,
+    limit: Lsn,
+) -> Option<Action> {
+    let target = Lsn(state.archived?.0.min(limit.0));
+    let here = obs.slot_positions.get(render::ARCHIVE_SLOT)?;
+    let step = obs.wal_segment_size.max(1);
+    (target.0 >= here.0 + step)
+        .then(|| Action::AdvanceSlots([(render::ARCHIVE_SLOT.to_owned(), target)].into()))
+}
+
+/// Whether the member can be elected primary.
 fn is_candidate(member: &Member) -> bool {
     member.role == Role::Voter && member.admin == AdminState::Online
 }
@@ -738,7 +864,7 @@ mod tests {
     use super::*;
     use crate::state::tests::{cluster, pos};
     use crate::types::{Term, TimelineId};
-    use crate::{Role, WalPosition};
+    use crate::{Role, TimelineSwitch, WalPosition};
 
     fn standby_obs(lsn: u64) -> LocalObservation {
         LocalObservation {
@@ -753,11 +879,15 @@ mod tests {
             timeline_history: Vec::new(),
             replication: BTreeMap::new(),
             stale_logical_slots: BTreeSet::new(),
-            not_streaming_for: Duration::ZERO,
+            no_progress_for: Duration::ZERO,
             rejected_settings: BTreeSet::new(),
             restarted_for: None,
             replay_stalled: false,
             slot_positions: BTreeMap::new(),
+            archive_mode: ArchiveMode::Off,
+            unarchived_from: None,
+            rearchived: None,
+            wal_segment_size: 16 << 20,
         }
     }
 
@@ -942,7 +1072,7 @@ mod tests {
         let mut s = cluster(3);
         let mut obs = with_conf(standby_obs(10), Some(follow_pg1("pg2")));
         obs.wal_receiver = WalReceiver::Stopped;
-        obs.not_streaming_for = Duration::from_secs(600);
+        obs.no_progress_for = Duration::from_secs(600);
         let mut c = Controller::new(NodeId(2));
         assert!(c.plan(&s, &obs).is_empty(), "off by default");
 
@@ -952,9 +1082,9 @@ mod tests {
         };
         assert_eq!(c.plan(&s, &obs), vec![reclone]);
 
-        obs.not_streaming_for = Duration::from_secs(299);
+        obs.no_progress_for = Duration::from_secs(299);
         assert!(c.plan(&s, &obs).is_empty(), "not yet");
-        obs.not_streaming_for = Duration::from_secs(600);
+        obs.no_progress_for = Duration::from_secs(600);
         // Settings not in effect yet: fix those first.
         let mut unapplied = obs.clone();
         unapplied.managed_on_disk = None;
@@ -1480,6 +1610,160 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, Action::ReconcileSlots(_) | Action::AdvanceSlots(_)))
         );
+    }
+
+    #[test]
+    fn primary_reports_archiving_and_candidates_keep_unarchived_wal() {
+        let mut s = cluster(3);
+        let mib = |n: u64| Lsn(n << 20);
+        let proposals = |actions: &[Action]| -> Vec<Command> {
+            actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::Propose(c) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Not archiving: nothing to report or keep.
+        let mut obs = primary_obs(&s, 10);
+        assert!(proposals(&Controller::new(NodeId(1)).plan(&s, &obs)).is_empty());
+
+        // The first progress is reported; until then there is nothing to re-archive.
+        obs.archive_mode = ArchiveMode::On;
+        obs.unarchived_from = Some(mib(32));
+        let report = Command::ReportArchived {
+            node: NodeId(1),
+            upto: Some(mib(32)),
+        };
+        let actions = Controller::new(NodeId(1)).plan(&s, &obs);
+        assert_eq!(proposals(&actions), vec![report.clone()]);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Rearchive { .. }))
+        );
+        s.apply(report).unwrap();
+
+        // The primary keeps the archive slot, and hands its archiver the earlier timelines'
+        // segments before it reports again: none on the first timeline.
+        obs.unarchived_from = Some(mib(48));
+        let actions = Controller::new(NodeId(1)).plan(&s, &obs);
+        let Some(Action::ReconcileSlots(slots)) = actions.first() else {
+            panic!("{actions:?}");
+        };
+        assert!(slots.contains("synod_archive"), "{slots:?}");
+        assert!(actions.contains(&Action::Rearchive {
+            timeline: TimelineId(1),
+            segments: Vec::new(),
+        }));
+        assert!(proposals(&actions).is_empty());
+        obs.rearchived = Some(TimelineId(1));
+        let report = Command::ReportArchived {
+            node: NodeId(1),
+            upto: Some(mib(48)),
+        };
+        assert_eq!(
+            proposals(&Controller::new(NodeId(1)).plan(&s, &obs)),
+            vec![report.clone()]
+        );
+        s.apply(report).unwrap();
+        // No progress, no report; and the slot follows the progress a segment at a time.
+        obs.slot_positions = [("synod_archive".to_owned(), mib(16))].into();
+        let actions = Controller::new(NodeId(1)).plan(&s, &obs);
+        assert!(proposals(&actions).is_empty());
+        assert!(actions.contains(&Action::AdvanceSlots(
+            [("synod_archive".to_owned(), mib(48))].into()
+        )));
+        assert_eq!(
+            s.apply(Command::ReportArchived {
+                node: NodeId(2),
+                upto: None
+            }),
+            Err(crate::ApplyError::NotPrimary(NodeId(2)))
+        );
+
+        // A candidate keeps the WAL not archived yet, never more than it replayed.
+        let mut standby = with_conf(standby_obs(40 << 20), Some(follow_pg1("pg2")));
+        standby.slot_positions = [("synod_archive".to_owned(), mib(0))].into();
+        let actions = Controller::new(NodeId(2)).plan(&s, &standby);
+        assert!(actions.contains(&Action::ReconcileSlots(["synod_archive".to_owned()].into())));
+        assert!(actions.contains(&Action::AdvanceSlots(
+            [("synod_archive".to_owned(), mib(40))].into()
+        )));
+
+        // Archiving turned off (or every server archiving itself): reported, slot dropped.
+        obs.archive_mode = ArchiveMode::Always;
+        let report = Command::ReportArchived {
+            node: NodeId(1),
+            upto: None,
+        };
+        assert_eq!(
+            proposals(&Controller::new(NodeId(1)).plan(&s, &obs)),
+            vec![report.clone()]
+        );
+        s.apply(report).unwrap();
+        let actions = Controller::new(NodeId(2)).plan(&s, &standby);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::ReconcileSlots(_)))
+        );
+    }
+
+    #[test]
+    fn new_primary_rearchives_whole_segments_of_earlier_timelines() {
+        let mut s = cluster(3);
+        let mib = |n: u64| Lsn(n << 20);
+        s.apply(Command::ReportArchived {
+            node: NodeId(1),
+            upto: Some(mib(48)),
+        })
+        .unwrap();
+        let mut obs = primary_obs(&s, 10);
+        obs.archive_mode = ArchiveMode::On;
+        obs.position = WalPosition {
+            timeline: TimelineId(3),
+            lsn: mib(120),
+        };
+        let c = Controller::new(NodeId(1));
+        assert_eq!(c.rearchive(&s, &obs), None, "wait for the history file");
+
+        obs.timeline_history = vec![
+            TimelineSwitch {
+                from: TimelineId(1),
+                to: TimelineId(2),
+                at: Lsn(mib(70).0 + 0x100),
+            },
+            TimelineSwitch {
+                from: TimelineId(2),
+                to: TimelineId(3),
+                at: Lsn(mib(100).0 + 5),
+            },
+        ];
+        // Timeline 1 from the reported position to its last whole segment; timeline 2 from
+        // its first whole segment on.
+        assert_eq!(
+            c.rearchive(&s, &obs),
+            Some(Action::Rearchive {
+                timeline: TimelineId(3),
+                segments: vec![
+                    WalSegments {
+                        timeline: TimelineId(1),
+                        from: mib(48),
+                        to: mib(64),
+                    },
+                    WalSegments {
+                        timeline: TimelineId(2),
+                        from: mib(80),
+                        to: mib(96),
+                    },
+                ],
+            })
+        );
+        obs.rearchived = Some(TimelineId(3));
+        assert_eq!(c.rearchive(&s, &obs), None, "once per timeline");
     }
 
     #[test]

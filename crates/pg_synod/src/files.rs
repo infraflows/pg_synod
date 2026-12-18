@@ -7,19 +7,25 @@
 //!   primary; holds the conninfo of the rewind source. `synod preflight` acts on it.
 //! - `pg_synod/needs_reclone`: written before shutting down a standby that could not stream
 //!   for too long; holds the conninfo to copy the data directory from afresh.
+//! - `pg_synod/rearchived`: the timeline on which this node, as a new primary, last handed
+//!   its archiver the segments of earlier timelines (see `cluster::Action::Rearchive`).
 //! - `pg_wal/<timeline>.history`: read to learn the chain of timelines leading to this one.
+//! - `pg_wal/archive_status/`: what the archiver still has to do (`.ready`) and has done
+//!   (`.done`).
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cluster::{Lsn, TimelineId, TimelineSwitch};
+use cluster::{Lsn, TimelineId, TimelineSwitch, WalSegments};
 use pgrx::pg_sys;
 
 const MEMBER: &str = "pg_synod/member";
 const NEEDS_REWIND: &str = "pg_synod/needs_rewind";
 const NEEDS_RECLONE: &str = "pg_synod/needs_reclone";
 const RESTARTED_FOR: &str = "pg_synod/restarted_for";
+const REARCHIVED: &str = "pg_synod/rearchived";
+const ARCHIVE_STATUS: &str = "pg_wal/archive_status";
 
 pub fn data_dir() -> PathBuf {
     // SAFETY: DataDir is set by the postmaster before shared libraries are loaded and never
@@ -76,6 +82,98 @@ pub fn clear_restart_mark(data_dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// The timeline recorded by [`rearchive`], if any.
+pub fn rearchived(data_dir: &Path) -> Option<TimelineId> {
+    fs::read_to_string(data_dir.join(REARCHIVED))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(TimelineId)
+}
+
+/// What [`rearchive`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Rearchived {
+    /// Segments handed back to the archiver.
+    pub marked: usize,
+    /// Segments already gone from pg_wal; the archive lacks them unless the old primary
+    /// archived them after all.
+    pub missing: Vec<String>,
+}
+
+/// Hands `segments` back to the archiver: each one marked archived (`.done`) is marked ready
+/// again. A segment without either status is left alone, since PostgreSQL marks it ready by
+/// itself. Then records `timeline` as handled.
+pub fn rearchive(
+    data_dir: &Path,
+    timeline: TimelineId,
+    segments: &[WalSegments],
+    segment_size: u64,
+) -> io::Result<Rearchived> {
+    let status = data_dir.join(ARCHIVE_STATUS);
+    let mut outcome = Rearchived::default();
+    for range in segments {
+        for segno in range.from.0 / segment_size..range.to.0 / segment_size {
+            let name = segment_name(range.timeline, segno, segment_size);
+            if !data_dir.join("pg_wal").join(&name).exists() {
+                outcome.missing.push(name);
+                continue;
+            }
+            let done = status.join(format!("{name}.done"));
+            match fs::rename(&done, status.join(format!("{name}.ready"))) {
+                Ok(()) => outcome.marked += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if outcome.marked > 0 {
+        fs::File::open(&status)?.sync_all()?;
+    }
+    write_marker(&data_dir.join(REARCHIVED), &timeline.0.to_string())?;
+    Ok(outcome)
+}
+
+/// The start of the oldest WAL segment the archiver has yet to archive, if any.
+pub fn oldest_unarchived(data_dir: &Path, segment_size: u64) -> io::Result<Option<Lsn>> {
+    let mut oldest: Option<u64> = None;
+    for entry in fs::read_dir(data_dir.join(ARCHIVE_STATUS))? {
+        let name = entry?.file_name();
+        let Some(segno) = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".ready"))
+            .and_then(|n| parse_segment_name(n, segment_size))
+        else {
+            continue;
+        };
+        oldest = Some(oldest.map_or(segno, |o| o.min(segno)));
+    }
+    Ok(oldest.map(|segno| Lsn(segno * segment_size)))
+}
+
+/// A WAL segment's file name, as PostgreSQL's `XLogFileName`.
+pub fn segment_name(timeline: TimelineId, segno: u64, segment_size: u64) -> String {
+    let per_id = 0x1_0000_0000 / segment_size;
+    format!(
+        "{:08X}{:08X}{:08X}",
+        timeline.0,
+        segno / per_id,
+        segno % per_id
+    )
+}
+
+/// The segment number in a WAL segment's file name; `None` for any other file, such as a
+/// history file or a `.partial` segment.
+fn parse_segment_name(name: &str, segment_size: u64) -> Option<u64> {
+    if name.len() != 24 || !name.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let log = u64::from_str_radix(&name[8..16], 16).ok()?;
+    let seg = u64::from_str_radix(&name[16..24], 16).ok()?;
+    Some(log * (0x1_0000_0000 / segment_size) + seg)
 }
 
 fn write_marker(path: &Path, source_conninfo: &str) -> io::Result<()> {

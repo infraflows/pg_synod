@@ -26,17 +26,21 @@ commands:
   preflight -D <pgdata> [--pg-rewind <path>] [--pg-basebackup <path>]
               run before the postmaster starts: rewind the data directory, or copy it
               afresh from the primary, if the pg_synod worker asked for it; a failed
-              rewind falls back to a fresh copy unless synod.auto_reclone is off
+              rewind falls back to a fresh copy unless synod.auto_reclone is off; with
+              synod.clone_command the copy is restored from a backup first
               (pgdata defaults to $PGDATA)
   clone -D <pgdata> (--source <conninfo> | --target <host:port> [SECURITY])
-        --node-id <id> --node-name <name>
+        [--clone-command <command>] --node-id <id> --node-name <name>
         --local-address <host:port> --replication-conninfo <conninfo>
         [--set <name>=<value>]... [--pg-basebackup <path>]
               create a new member's data directory from an existing member; then start
               the server and run SELECT synod.join(). --target asks the member at that
               group communication address for the primary and copies from it, so the
               primary keeps the WAL the copy needs (best); --source copies from the
-              server that conninfo names
+              server that conninfo names. --clone-command restores a backup instead of
+              pg_basebackup (%p is the data directory), and the copy catches up from the
+              archive through restore_command; --target then only supplies the cluster
+              settings
   witness --node-id <id> --node-name <name> --listen <host:port> --data-dir <dir>
           [--advertise <host:port>] [--seed <host:port>]... [--http <host:port>]
           [--http-cert <file> --http-key <file>] [--http-allow <addresses>]
@@ -134,11 +138,13 @@ fn preflight_command(args: &[String]) -> ExitCode {
     };
     let auto_reclone = status::config_setting(&pgdata, "synod.auto_reclone")
         .is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
+    let clone_command = status::config_setting(&pgdata, "synod.clone_command");
     let options = preflight::Options {
         pgdata,
         pg_rewind,
         pg_basebackup,
         auto_reclone,
+        clone_command,
     };
     match preflight::run(&options) {
         Ok(preflight::Outcome::NothingToDo) => ExitCode::SUCCESS,
@@ -146,10 +152,19 @@ fn preflight_command(args: &[String]) -> ExitCode {
             println!("synod preflight: rewound from {source}; the node will start as a standby");
             ExitCode::SUCCESS
         }
-        Ok(preflight::Outcome::Recloned { source }) => {
-            println!(
-                "synod preflight: copied the data afresh from {source}; the node will start as a standby"
-            );
+        Ok(preflight::Outcome::Recloned {
+            source,
+            from_backup,
+        }) => {
+            if from_backup {
+                println!(
+                    "synod preflight: restored the data from a backup with synod.clone_command; the node will start as a standby and catch up from the archive"
+                );
+            } else {
+                println!(
+                    "synod preflight: copied the data afresh from {source}; the node will start as a standby"
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -170,6 +185,7 @@ fn clone_command(args: &[String]) -> ExitCode {
     let mut settings = Vec::new();
     let mut pg_basebackup = PathBuf::from("pg_basebackup");
     let mut target = None;
+    let mut clone_command = None;
     let mut security = SecurityFlags::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -193,37 +209,49 @@ fn clone_command(args: &[String]) -> ExitCode {
                 None => return usage_error(&format!("--set {value:?} is not name=value")),
             },
             "--pg-basebackup" => pg_basebackup = value.into(),
+            "--clone-command" => clone_command = Some(value.clone()),
             other => return usage_error(&format!("unknown option {other}")),
         }
     }
-    let source = match (source, target) {
-        (Some(source), None) => Some(source),
-        (None, Some(target)) => {
-            let found = security.transport(None).and_then(|transport| {
-                let status = status::fetch(&target, &transport, Duration::from_secs(5))?;
-                clone::primary_source(&status)
-            });
-            match found {
-                Ok(source) => Some(source),
-                Err(e) => {
-                    eprintln!("synod clone: cannot find the primary through {target}: {e}");
-                    return ExitCode::FAILURE;
-                }
+    if source.is_some() && target.is_some() {
+        return usage_error("give --source or --target, not both");
+    }
+    if source.is_some() && clone_command.is_some() {
+        return usage_error("--source copies with pg_basebackup; --clone-command does not");
+    }
+    // With --target, the cluster tells the primary to copy from and its settings.
+    let mut cluster_settings = None;
+    if let Some(target) = &target {
+        let status = security
+            .transport(None)
+            .and_then(|transport| status::fetch(target, &transport, Duration::from_secs(5)));
+        let found = status.and_then(|status| {
+            cluster_settings = Some(status.settings.clone().into_iter().collect());
+            if clone_command.is_some() {
+                Ok(None)
+            } else {
+                clone::primary_source(&status).map(Some)
+            }
+        });
+        match found {
+            Ok(found) => source = found,
+            Err(e) => {
+                eprintln!("synod clone: cannot find the primary through {target}: {e}");
+                return ExitCode::FAILURE;
             }
         }
-        (Some(_), Some(_)) => return usage_error("give --source or --target, not both"),
-        (None, None) => None,
-    };
+    }
+    if source.is_none() && clone_command.is_none() {
+        return usage_error("give --source, --target or --clone-command");
+    }
     let (
         Some(pgdata),
-        Some(source),
         Some(node_id),
         Some(node_name),
         Some(local_address),
         Some(replication_conninfo),
     ) = (
         pgdata,
-        source,
         node_id,
         node_name,
         local_address,
@@ -231,12 +259,14 @@ fn clone_command(args: &[String]) -> ExitCode {
     )
     else {
         return usage_error(
-            "-D, --source or --target, --node-id, --node-name, --local-address and --replication-conninfo are required",
+            "-D, --node-id, --node-name, --local-address and --replication-conninfo are required",
         );
     };
     let options = clone::Options {
         pgdata,
         source,
+        clone_command,
+        cluster_settings,
         node_id,
         node_name,
         local_address,

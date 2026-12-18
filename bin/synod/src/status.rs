@@ -44,6 +44,8 @@ pub struct StatusView {
     pub upstream: Option<String>,
     /// Slots kept for external consumers, with the primary's latest reported position.
     pub external_slots: BTreeMap<String, Option<String>>,
+    /// Archiving with archive_mode = on: everything before this position is archived.
+    pub archived: Option<String>,
     pub health: Health,
 }
 
@@ -325,6 +327,7 @@ pub fn view(status: &pb::GetStatusResponse) -> StatusView {
                 )
             })
             .collect(),
+        archived: status.archived_lsn.map(|lsn| cluster::Lsn(lsn).to_string()),
         upstream: status.upstream.as_ref().map(|u| match &u.slot {
             Some(slot) => format!("{} (slot {slot})", u.conninfo),
             None => u.conninfo.clone(),
@@ -408,6 +411,9 @@ pub fn render_text(view: &StatusView) -> String {
             })
             .collect();
         let _ = writeln!(out, "ext. slots  {}", slots.join(", "));
+    }
+    if let Some(archived) = &view.archived {
+        let _ = writeln!(out, "archive     archived up to {archived}");
     }
     if view.failover_paused {
         let _ = writeln!(out, "maintenance automatic failover paused");
@@ -709,6 +715,7 @@ mod tests {
             restart: None,
             upstream: None,
             external_slots: Default::default(),
+            archived_lsn: None,
             cluster_level: 1,
         }
     }

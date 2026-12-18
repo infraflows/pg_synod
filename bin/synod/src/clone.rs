@@ -1,8 +1,13 @@
 //! `synod clone`: creates the data directory of a new member from an existing one.
 //!
-//! The copy comes from pg_basebackup and is then made this node's own:
-//! - files that belong to the source member are removed: its Raft identity and log, its
-//!   membership and rewind markers, and its managed.conf (the controller writes a new one);
+//! The copy comes from pg_basebackup, or from a backup through `--clone-command`, and is
+//! then made this node's own:
+//! - files that belong to the source member are removed: its Raft identity and log, and its
+//!   membership and rewind markers;
+//! - managed.conf keeps only the cluster-wide settings, from the cluster when `--target` is
+//!   given and from the copy otherwise: the server needs them, `restore_command` above all,
+//!   before the controller runs and writes the rest;
+//! - a `recovery.signal` is removed: it would promote the copy at the end of the archive;
 //! - settings the controller manages are removed from `postgresql.auto.conf`, where they
 //!   would override managed.conf (`pg_basebackup -R` puts `primary_conninfo` there, which is
 //!   why it is not used);
@@ -18,20 +23,29 @@
 //! not the primary's, which the member streams from. With `--target`, clone asks the cluster
 //! which member is the primary and copies from it through its replication conninfo.
 //!
+//! `--clone-command` runs a shell command that restores a backup into the data directory,
+//! such as `pgbackrest --stanza=main restore --pg1-path=%p` or `wal-g backup-fetch %p LATEST`
+//! (`%p` is the directory, also in `$PGDATA`). The copy then replays WAL from the archive
+//! through `restore_command` until it can stream; no slot is created, since the primary
+//! creates the member's slot when it joins.
+//!
 //! The server is not started: start it, then run `SELECT synod.join()` to join the cluster.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use cluster::NodeId;
 use cluster::member::validate_name;
 use cluster::render::{quote_guc_string, slot_name};
+use cluster::{ManagedConf, NodeId};
 use protocol::synod::v1 as pb;
 
 /// Files under `pg_synod/` that belong to the member they were copied from.
-const SOURCE_FILES: [&str; 4] = ["raft.redb", "member", "needs_rewind", "managed.conf"];
+const SOURCE_FILES: [&str; 3] = ["raft.redb", "member", "needs_rewind"];
+
+const MANAGED_CONF: &str = "pg_synod/managed.conf";
 
 /// Settings only the controller may set, through managed.conf.
 const MANAGED_SETTINGS: [&str; 3] = [
@@ -47,8 +61,13 @@ const CLONE_HEADER: &str = "# Set by synod clone for this member.";
 
 pub struct Options {
     pub pgdata: PathBuf,
-    /// conninfo of the member to copy from; any member works, primary or standby.
-    pub source: String,
+    /// conninfo of the member to copy from with pg_basebackup; any member works, primary or
+    /// standby.
+    pub source: Option<String>,
+    /// A shell command that restores a backup into `%p`, instead of pg_basebackup.
+    pub clone_command: Option<String>,
+    /// The cluster-wide settings, when known from the cluster; otherwise the copy's.
+    pub cluster_settings: Option<BTreeMap<String, String>>,
     pub node_id: u64,
     pub node_name: String,
     pub local_address: String,
@@ -71,10 +90,22 @@ pub fn run(options: &Options) -> Result<Report, String> {
         return Err(format!("{} exists and is not empty", pgdata.display()));
     }
 
-    let slot = slot_name(NodeId(options.node_id));
-    match basebackup(options, &slot, true) {
-        Err(e) if e.contains("already exists") => basebackup(options, &slot, false)?,
-        result => result?,
+    match (&options.source, &options.clone_command) {
+        (Some(source), None) => {
+            let slot = slot_name(NodeId(options.node_id));
+            match basebackup(options, source, &slot, true) {
+                Err(e) if e.contains("already exists") => {
+                    basebackup(options, source, &slot, false)?
+                }
+                result => result?,
+            }
+        }
+        (None, Some(command)) => {
+            create_private_dir(pgdata)
+                .map_err(|e| format!("creating {}: {e}", pgdata.display()))?;
+            crate::preflight::run_clone_command(command, pgdata)?;
+        }
+        _ => return Err("copy with pg_basebackup from a source or with a clone command".into()),
     }
 
     for name in SOURCE_FILES {
@@ -85,14 +116,65 @@ pub fn run(options: &Options) -> Result<Report, String> {
             return Err(format!("removing {}: {e}", path.display()));
         }
     }
+    let cluster_settings = write_cluster_settings(pgdata, options.cluster_settings.as_ref())
+        .map_err(|e| format!("writing {MANAGED_CONF}: {e}"))?;
     write_auto_conf(pgdata, &settings).map_err(|e| format!("writing {AUTO_CONF}: {e}"))?;
+    if let Err(e) = fs::remove_file(pgdata.join("recovery.signal"))
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(format!("removing recovery.signal: {e}"));
+    }
     fs::File::create(pgdata.join("standby.signal"))
         .and_then(|f| f.sync_all())
         .map_err(|e| format!("creating standby.signal: {e}"))?;
 
-    Ok(Report {
-        warnings: check_copied_config(pgdata),
-    })
+    let mut warnings = check_copied_config(pgdata);
+    let restores = cluster_settings.contains_key("restore_command")
+        || crate::status::config_setting(pgdata, "restore_command").is_some();
+    if options.clone_command.is_some() && !restores {
+        warnings.push(
+            "restore_command is set neither cluster-wide nor in the copied configuration;              the copy cannot replay the WAL it needs from the archive"
+                .into(),
+        );
+    }
+    Ok(Report { warnings })
+}
+
+/// Replaces managed.conf with only the cluster-wide settings: `known`, or else those of the
+/// copied file. Returns the settings written.
+fn write_cluster_settings(
+    pgdata: &Path,
+    known: Option<&BTreeMap<String, String>>,
+) -> io::Result<BTreeMap<String, String>> {
+    let path = pgdata.join(MANAGED_CONF);
+    let settings = match known {
+        Some(settings) => settings.clone(),
+        None => fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| ManagedConf::parse_file(&text))
+            .map(|conf| conf.settings)
+            .unwrap_or_default(),
+    };
+    let conf = ManagedConf {
+        settings: settings.clone(),
+        ..ManagedConf::default()
+    };
+    fs::create_dir_all(pgdata.join("pg_synod"))?;
+    fs::write(&path, conf.render_file())?;
+    fs::File::open(&path)?.sync_all()?;
+    Ok(settings)
+}
+
+/// Creates `dir` readable by its owner only, as PostgreSQL wants its data directory.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.exists() {
+        return Ok(());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 /// The replication conninfo of the cluster's current primary, from a member's status.
@@ -122,13 +204,13 @@ pub fn primary_source(status: &pb::GetStatusResponse) -> Result<String, String> 
 
 /// Runs pg_basebackup streaming WAL through `slot`, which it creates first when `create`.
 /// Its error output is passed on; on failure it is also part of the error.
-fn basebackup(options: &Options, slot: &str, create: bool) -> Result<(), String> {
+fn basebackup(options: &Options, source: &str, slot: &str, create: bool) -> Result<(), String> {
     let mut command = Command::new(&options.pg_basebackup);
     command
         .arg("--pgdata")
         .arg(&options.pgdata)
         .arg("--dbname")
-        .arg(&options.source)
+        .arg(source)
         .args(["--wal-method=stream", "--checkpoint=fast"])
         .arg(format!("--slot={slot}"));
     if create {
@@ -298,7 +380,9 @@ mod tests {
     fn options(root: &Path, pg_basebackup: PathBuf) -> Options {
         Options {
             pgdata: root.join("n2"),
-            source: "host=pg1 port=5432 user=replicator".into(),
+            source: Some("host=pg1 port=5432 user=replicator".into()),
+            clone_command: None,
+            cluster_settings: None,
             node_id: 2,
             node_name: "pg2".into(),
             local_address: "10.0.0.2:7432".into(),
@@ -331,6 +415,12 @@ mod tests {
             );
         }
         assert!(pgdata.join("standby.signal").exists());
+        let managed = fs::read_to_string(pgdata.join(MANAGED_CONF)).unwrap();
+        assert_eq!(
+            ManagedConf::parse_file(&managed),
+            Some(ManagedConf::default()),
+            "{managed}"
+        );
 
         let auto = fs::read_to_string(pgdata.join(AUTO_CONF)).unwrap();
         assert!(
@@ -423,6 +513,68 @@ for a in \"$@\"; do [ \"$a\" = --create-slot ] && \
         let args = fs::read_to_string(root.path().join("args")).unwrap();
         assert!(args.contains("--slot=synod_pg_2"), "{args}");
         assert!(!args.contains("--create-slot"), "{args}");
+    }
+
+    #[test]
+    fn restores_a_backup_with_the_clone_command() {
+        let root = tempfile::tempdir().unwrap();
+        // A backup of a primary: its managed.conf carries the cluster settings, and the
+        // restore leaves a recovery.signal behind.
+        let backup = root.path().join("backup");
+        fs::create_dir_all(backup.join("pg_synod")).unwrap();
+        fs::write(backup.join("PG_VERSION"), "18\n").unwrap();
+        fs::write(backup.join("recovery.signal"), "").unwrap();
+        let primary = ManagedConf {
+            synchronous_standby_names: "ANY 1 (\"pg2\")".into(),
+            settings: [("restore_command".to_owned(), "cp /a/%f %p".to_owned())].into(),
+            ..ManagedConf::default()
+        };
+        fs::write(backup.join(MANAGED_CONF), primary.render_file()).unwrap();
+        fs::write(backup.join("pg_synod/raft.redb"), "source").unwrap();
+
+        let mut opts = options(root.path(), "/nonexistent".into());
+        opts.source = None;
+        opts.clone_command = Some(format!(
+            "cp -R {}/. %p && test \"$PGDATA\" = %p",
+            backup.display()
+        ));
+        let report = run(&opts).unwrap();
+        assert!(report.warnings.len() == 2, "configuration only: {report:?}");
+
+        let pgdata = &opts.pgdata;
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(pgdata).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(pgdata.join("PG_VERSION").exists());
+        assert!(!pgdata.join("pg_synod/raft.redb").exists());
+        assert!(!pgdata.join("recovery.signal").exists());
+        assert!(pgdata.join("standby.signal").exists());
+        let managed =
+            ManagedConf::parse_file(&fs::read_to_string(pgdata.join(MANAGED_CONF)).unwrap())
+                .unwrap();
+        assert_eq!(managed.settings, primary.settings);
+        assert!(managed.synchronous_standby_names.is_empty());
+
+        // Without restore_command anywhere, a warning; settings known from the cluster win.
+        let mut opts = options(root.path(), "/nonexistent".into());
+        opts.pgdata = root.path().join("n3");
+        opts.source = None;
+        opts.clone_command = Some(format!("cp -R {}/. %p", backup.display()));
+        opts.cluster_settings = Some(BTreeMap::new());
+        let report = run(&opts).unwrap();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("restore_command")),
+            "{report:?}"
+        );
+
+        opts.pgdata = root.path().join("n4");
+        opts.clone_command = Some("exit 3".into());
+        assert!(run(&opts).is_err());
     }
 
     #[test]

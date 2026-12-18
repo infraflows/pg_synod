@@ -147,8 +147,8 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
         Spi::connect(|client| {
             let rows = client.select(
                 "SELECT slot_name::text, restart_lsn::text FROM pg_replication_slots \
-                 WHERE slot_type = 'physical' AND slot_name LIKE 'synod\\_ext\\_%' \
-                 AND restart_lsn IS NOT NULL",
+                 WHERE slot_type = 'physical' AND restart_lsn IS NOT NULL \
+                 AND (slot_name LIKE 'synod\\_ext\\_%' OR slot_name = 'synod_archive')",
                 None,
                 &[],
             )?;
@@ -161,7 +161,7 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
             }
             Ok::<_, pgrx::spi::Error>(())
         })
-        .unwrap_or_else(|e| warning!("pg_synod: reading external slots: {e}"));
+        .unwrap_or_else(|e| warning!("pg_synod: reading external and archive slots: {e}"));
         SpiObservation {
             managed,
             replication,
@@ -336,7 +336,7 @@ pub fn reconcile_slots(wanted: &BTreeSet<String>) {
 /// server clamps the target).
 pub fn advance_slots(targets: &BTreeMap<String, Lsn>) {
     for (name, lsn) in targets {
-        // Slot names are synod_ext_ and a validated name: [a-z0-9_] only.
+        // Slot names are synod_archive, or synod_ext_ and a validated name: [a-z0-9_] only.
         let sql =
             format!("SELECT end_lsn::text FROM pg_replication_slot_advance('{name}', '{lsn}')");
         guarded("advancing a replication slot", move || {

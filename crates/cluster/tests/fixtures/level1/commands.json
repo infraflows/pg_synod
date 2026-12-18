@@ -156,6 +156,12 @@
     }
   },
   {
+    "ReportArchived": {
+      "node": 3,
+      "upto": 33554432
+    }
+  },
+  {
     "SetSyncDegraded": {
       "degraded": true
     }
