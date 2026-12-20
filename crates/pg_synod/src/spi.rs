@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{RefUnwindSafe, UnwindSafe};
 
-use cluster::{Lsn, ManagedConf, Term};
+use cluster::{Lsn, ManagedConf, Term, TimelineId};
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::pg_sys::panic::CaughtError;
 use pgrx::prelude::*;
@@ -70,7 +70,14 @@ pub struct SpiObservation {
     pub slot_positions: BTreeMap<String, Lsn>,
     /// pg_stat_archiver.failed_count.
     pub archive_failed_count: u64,
+    /// Primary on PostgreSQL 15 only: the timeline of the latest checkpoint in pg_control,
+    /// which that version's pg_rewind takes for the timeline of its source.
+    pub checkpoint_timeline: Option<TimelineId>,
 }
+
+/// Whether this server's pg_rewind takes a source's timeline from its latest checkpoint alone
+/// (PostgreSQL 16 also looks at the minimum recovery point, which a promotion moves at once).
+const REWIND_READS_CHECKPOINT_TIMELINE: bool = pg_sys::PG_VERSION_NUM < 160_000;
 
 pub fn observe(primary: bool) -> Option<SpiObservation> {
     guarded("observing the server", move || {
@@ -168,8 +175,14 @@ pub fn observe(primary: bool) -> Option<SpiObservation> {
         .unwrap_or_else(|e| warning!("pg_synod: reading external and archive slots: {e}"));
         let archive_failed_count =
             select_one::<i64>("SELECT failed_count FROM pg_stat_archiver").unwrap_or(0);
+        let checkpoint_timeline = (primary && REWIND_READS_CHECKPOINT_TIMELINE)
+            .then(|| select_one::<i32>("SELECT timeline_id FROM pg_control_checkpoint()"))
+            .flatten()
+            .and_then(|tli| u32::try_from(tli).ok())
+            .map(TimelineId);
         SpiObservation {
             archive_failed_count: u64::try_from(archive_failed_count).unwrap_or(0),
+            checkpoint_timeline,
             managed,
             replication,
             replay,
@@ -236,6 +249,15 @@ pub fn promote() -> bool {
     })
     .flatten()
     .unwrap_or(false)
+}
+
+/// Asks the checkpointer for an immediate checkpoint and returns at once; a checkpoint already
+/// under way, such as the spread one a promotion starts, then finishes without delay.
+pub fn request_checkpoint() {
+    let flags = pg_sys::CHECKPOINT_IMMEDIATE | pg_sys::CHECKPOINT_FORCE;
+    // SAFETY: only signals the checkpointer; any backend may call it, in or out of a
+    // transaction. Without CHECKPOINT_WAIT it does not wait for the checkpoint.
+    unsafe { pg_sys::RequestCheckpoint(flags as std::ffi::c_int) };
 }
 
 /// Writes a non-transactional logical message marking the start of `term` in the WAL.

@@ -238,6 +238,7 @@ impl ControlLoop {
             unarchived_from,
             rearchived: files::rearchived(&self.data_dir),
             wal_segment_size,
+            checkpoint_timeline: sql.checkpoint_timeline,
         };
 
         self.controller.set_failover_slots(guc::failover_slots());
@@ -318,6 +319,7 @@ impl ControlLoop {
                     self.problem("promotion did not complete".into());
                 }
             }
+            Action::Checkpoint => spi::request_checkpoint(),
             Action::EmitTermMarker(term) => {
                 if self.marked_term != Some(term) && spi::emit_term_marker(term) {
                     self.marked_term = Some(term);

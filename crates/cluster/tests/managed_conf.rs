@@ -74,6 +74,7 @@ fn observation(in_recovery: bool) -> LocalObservation {
         unarchived_from: None,
         rearchived: None,
         wal_segment_size: 16 << 20,
+        checkpoint_timeline: None,
     }
 }
 

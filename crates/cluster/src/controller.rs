@@ -211,6 +211,10 @@ pub struct LocalObservation {
     pub rearchived: Option<TimelineId>,
     /// The server's `wal_segment_size`, in bytes.
     pub wal_segment_size: u64,
+    /// The timeline of the latest checkpoint in pg_control, where the server's pg_rewind takes
+    /// the timeline of a source from (PostgreSQL 15; later versions also look at the minimum
+    /// recovery point); `None` where that does not matter.
+    pub checkpoint_timeline: Option<TimelineId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,6 +223,8 @@ pub enum Action {
     WriteManagedConf(ManagedConf),
     /// `pg_promote(wait => true)`。
     Promote,
+    /// Ask for an immediate checkpoint, without waiting for it.
+    Checkpoint,
     /// Write a term marker into WAL with `pg_logical_emit_message`, once per term.
     EmitTermMarker(crate::Term),
     /// Make exactly these `synod_`-prefixed physical replication slots exist; drop the rest.
@@ -496,7 +502,17 @@ impl Controller {
             .timeline_history
             .last()
             .is_some_and(|s| s.to == obs.position.timeline);
-        if has_history {
+        // The other members rewind from here only once the promotion is recorded. pg_rewind of
+        // PostgreSQL 15 takes a source's timeline from its latest checkpoint, and the one the
+        // promotion starts is spread out: a member rewound before it ends gets a data directory
+        // that cannot start. So record the promotion only after a checkpoint on this timeline.
+        let checkpointed = obs
+            .checkpoint_timeline
+            .is_none_or(|tli| tli >= obs.position.timeline);
+        if has_history && !checkpointed {
+            actions.push(Action::Checkpoint);
+        }
+        if has_history && checkpointed {
             actions.extend(self.rearchive(state, obs));
             actions.push(Action::Propose(Command::Promoted {
                 term: t.term,
@@ -888,6 +904,7 @@ mod tests {
             unarchived_from: None,
             rearchived: None,
             wal_segment_size: 16 << 20,
+            checkpoint_timeline: None,
         }
     }
 
@@ -1859,13 +1876,25 @@ mod tests {
             timeline: TimelineId(2),
             lsn: Lsn(101),
         };
-        let actions = c.plan(&s, &obs);
-        assert!(actions.contains(&Action::Propose(Command::Promoted {
+        let promoted = Action::Propose(Command::Promoted {
             term: Term(2),
             node: NodeId(2),
             timeline: TimelineId(2),
             history: vec![crate::state::tests::switch(1, 2, 100)],
-        })));
+        });
+        let actions = c.plan(&s, &obs);
+        assert!(actions.contains(&promoted));
+
+        // Where pg_rewind reads a source's timeline from its latest checkpoint (PostgreSQL
+        // 15), the promotion is recorded only once a checkpoint ran on the new timeline.
+        obs.checkpoint_timeline = Some(TimelineId(1));
+        let actions = c.plan(&s, &obs);
+        assert!(actions.contains(&Action::Checkpoint), "{actions:?}");
+        assert!(!actions.contains(&promoted), "{actions:?}");
+        obs.checkpoint_timeline = Some(TimelineId(2));
+        let actions = c.plan(&s, &obs);
+        assert!(!actions.contains(&Action::Checkpoint), "{actions:?}");
+        assert!(actions.contains(&promoted), "{actions:?}");
 
         // The other nodes switch to following the winner.
         let follow = Controller::new(NodeId(3)).plan(&s, &standby_obs(100));

@@ -415,6 +415,7 @@ impl World {
             unarchived_from: None,
             rearchived: None,
             wal_segment_size: 16 << 20,
+            checkpoint_timeline: None,
         };
         for action in self.controllers[p].plan(&self.brain, &obs) {
             match action {
