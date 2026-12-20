@@ -163,9 +163,18 @@ synod_main() {
 
     docker_setup_env
     docker_create_db_directories
+    local parent
+    parent=$(dirname "$PGDATA")
     if [ "$(id -u)" = 0 ]; then
+        # synod preflight keeps this node's own files next to the data directory while it
+        # rewinds or recopies it. The PostgreSQL 18 image creates the parent as root.
+        if [ "$parent" = "/var/lib/postgresql/$PG_MAJOR" ]; then
+            chown postgres:postgres "$parent"
+        fi
         exec gosu postgres "$BASH_SOURCE" "$@"
     fi
+    [ -w "$parent" ] ||
+        synod_log "warning: $parent is not writable; synod preflight cannot rewind or recopy $PGDATA"
     synod_setup_pgpass
 
     if [ -z "$DATABASE_ALREADY_EXISTS" ]; then

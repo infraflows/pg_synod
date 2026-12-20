@@ -94,6 +94,15 @@ healthy() {
     return 1
 }
 
+# Healthy, and the primary takes writes: no transition under way.
+settled() {
+    local p
+    healthy && p=$(primary) && [ -n "$p" ] && [ "$(q "$p" "SELECT pg_is_in_recovery()")" = f ]
+}
+
+# How often synod preflight rewound a member.
+rewinds() { dc logs "$1" 2>&1 | grep -c "synod preflight: rewound from"; }
+
 openssl rand -hex 32 >"$WORK/cluster.secret"
 chown 999:999 "$WORK/cluster.secret"
 chmod 600 "$WORK/cluster.secret"
@@ -137,23 +146,22 @@ waitfor "a new primary after $old stopped" 60 '[ -n "$(primary)" ] && [ "$(prima
 new=$(primary)
 waitfor "$new takes writes" 30 '[ "$(q '"$new"' "WITH i AS (INSERT INTO t VALUES (101) RETURNING id) SELECT id FROM i")" = 101 ]'
 dc start "$old" >/dev/null
-waitfor "$old is back as a standby" 90 healthy
+waitfor "$old is back as a standby" 90 settled
 waitfor "$old replicates" 30 '[ "$(q '"$old"' "SELECT count(*) FROM t")" = 101 ]'
 
 say "rewind after a partition"
 old=$(primary)
-restarts=$(docker inspect -f '{{.RestartCount}}' "$(container "$old")")
+rewinds=$(rewinds "$old")
 docker network disconnect "$NET" "$(container "$old")" || fail "partitioning $old"
 # Commits only on the cut-off primary: its WAL diverges from what the others elect.
 q "$old" "SET synchronous_commit = local; INSERT INTO t SELECT generate_series(1001, 2000)" >/dev/null
 waitfor "a new primary after $old was cut off" 60 '[ -n "$(primary)" ] && [ "$(primary)" != '"$old"' ]'
 new=$(primary)
 docker network connect --ip "${IP[$old]}" "$NET" "$(container "$old")" || fail "reconnecting $old"
-waitfor "$old was rewound and restarted" 120 \
-    '[ "$(docker inspect -f "{{.RestartCount}}" '"$(container "$old")"')" -gt '"$restarts"' ] && running '"$old"
-waitfor "the cluster is healthy after the rewind" 120 healthy
-dc logs "$old" 2>&1 | grep -q "synod preflight: rewound from" || fail "no rewind in $old's log"
-say "ok: synod preflight rewound $old"
+# The worker stops the server, the restart policy starts the container again and synod
+# preflight rewinds the data directory before the server starts.
+waitfor "synod preflight rewound $old" 120 '[ "$(rewinds '"$old"')" -gt '"$rewinds"' ]'
+waitfor "the cluster is healthy after the rewind" 120 settled
 expect_eq "$old dropped what only it had" "$(q "$old" "SELECT count(*) FROM t WHERE id > 1000")" 0
 
 say "crashed primary"
@@ -162,13 +170,15 @@ restarts=$(docker inspect -f '{{.RestartCount}}' "$(container "$old")")
 kill -9 "$(docker inspect -f '{{.State.Pid}}' "$(container "$old")")"
 waitfor "$old restarted" 60 \
     '[ "$(docker inspect -f "{{.RestartCount}}" '"$(container "$old")"')" -gt '"$restarts"' ] && running '"$old"
-waitfor "the cluster is healthy after the crash" 120 healthy
+waitfor "$old accepts connections again" 60 'q '"$old"' "SELECT 1" | grep -qx 1'
+waitfor "the cluster is healthy after the crash" 120 settled
 
 say "switch-over"
 target=pg1
 [ "$(primary)" = pg1 ] && target=pg2
-synod "$target" switch-over --target "$target" || fail "switch-over to $target"
+# Retried while the cluster still settles a transition.
+waitfor "switch-over to $target" 60 'synod '"$target"' switch-over --target '"$target"
 expect_eq "$target is the primary" "$(primary)" "$target"
-waitfor "the cluster is healthy after the switch-over" 60 healthy
+waitfor "the cluster is healthy after the switch-over" 60 settled
 
 say "passed"
