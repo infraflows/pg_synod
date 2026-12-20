@@ -68,6 +68,8 @@ pub mod pg_test {
     pub fn postgresql_conf_options() -> Vec<&'static str> {
         vec![
             "shared_preload_libraries = 'pg_synod'",
+            // bootstrap needs what pg_rewind needs.
+            "wal_log_hints = on",
             "synod.node_name = 'pg1'",
             "synod.tick_interval = 100",
             "synod.node_id = 1",

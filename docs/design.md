@@ -212,7 +212,7 @@ bin/
 **部署要求。**
 
 - `postgresql.conf` 包含 `include_if_exists = 'pg_synod/managed.conf'`（文件内容的样例见仓库的 `conf/`）；`primary_conninfo`、`primary_slot_name`、`synchronous_standby_names` 不能在其他地方设置（`pg_basebackup -R` 会写入 `postgresql.auto.conf`，不要用 `-R`）。
-- 开启 data checksums 或 `wal_log_hints`（pg_rewind 需要；PG18 默认开启 checksums）。
+- 开启 data checksums 或 `wal_log_hints`（pg_rewind 需要；PG18 的 initdb 默认开启 checksums）。两者都没开时，`synod.bootstrap()` 和 `synod.join()` 拒绝执行；已入组的成员在后台进程启动时记一条警告。否则故障转移后分叉的成员每次回卷都会失败，只能整个重新 clone。
 - systemd：`ExecStartPre=synod preflight -D $PGDATA`（pg_rewind、pg_basebackup 不在 PATH 中时加 `--pg-rewind`、`--pg-basebackup`），`Restart=always`。降级、rewind 和重建都通过“关机 → 由 systemd 拉起”完成。
 
 **`synod preflight`。** 发现 `needs_rewind` 时调用 pg_rewind；先把本节点的配置文件和 `pg_synod/` 目录（Raft 身份与日志）保存到数据目录旁边，rewind 后恢复，避免被源节点的同名文件覆盖；完成后留下 `standby.signal`。中途中断的运行会在下次从保存的副本恢复。pg_rewind 失败时，若 `synod.auto_reclone` 开启（默认），改为重新 clone。发现 `needs_reclone` 时重新 clone，见下文“自动重新入组”。

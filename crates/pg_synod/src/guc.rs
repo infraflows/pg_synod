@@ -557,6 +557,35 @@ pub fn server_accepts(name: &str, value: &str, elevel: u32) -> bool {
     }
 }
 
+/// A core setting's current value as SHOW prints it, or "" when the server has none by that
+/// name.
+fn core_setting(name: &std::ffi::CStr) -> String {
+    // SAFETY: the name is a valid C string; GetConfigOption returns NULL or a pointer into the
+    // setting's storage, read before anything can change it.
+    let value = unsafe { pgrx::pg_sys::GetConfigOption(name.as_ptr(), true, false) };
+    if value.is_null() {
+        return String::new();
+    }
+    // SAFETY: non-NULL, a NUL-terminated string owned by the GUC machinery.
+    unsafe { std::ffi::CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Why pg_rewind could not rewind this server's data directory, if it could not: it needs data
+/// checksums or wal_log_hints. Without either, every rewind after a failover would fail and
+/// fall back to copying the whole data directory again.
+pub fn rewind_blocker() -> Option<&'static str> {
+    if core_setting(c"data_checksums") == "on" || core_setting(c"wal_log_hints") == "on" {
+        return None;
+    }
+    Some(
+        "pg_rewind needs data checksums or wal_log_hints, and this server has neither, so a \
+         member that diverged after a failover could only be copied afresh; set wal_log_hints = \
+         on and restart the server (or create the data directory with initdb --data-checksums)",
+    )
+}
+
 /// Whether this server can synchronize logical slots to standbys.
 pub const SERVER_SYNCS_SLOTS: bool = pgrx::pg_sys::PG_VERSION_NUM >= 170_000;
 

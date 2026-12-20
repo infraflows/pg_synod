@@ -247,6 +247,12 @@ fn warn_on_invalid_settings() {
     if guc::FAILOVER_SLOTS.get() && !guc::SERVER_SYNCS_SLOTS {
         warning!("pg_synod: synod.failover_slots needs PostgreSQL 17 or later; ignored");
     }
+    // Members that joined before bootstrap and join refused such a server.
+    if guc::node_id().is_some()
+        && let Some(blocker) = guc::rewind_blocker()
+    {
+        warning!("pg_synod: {blocker}");
+    }
     let name = guc::node_name();
     if name.is_empty() {
         warning!("pg_synod: synod.node_name is not set");

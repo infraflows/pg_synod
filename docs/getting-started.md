@@ -146,7 +146,7 @@ systemctl daemon-reload
 
 ## 2. 第一个节点：pg1
 
-在 pg1 上初始化数据目录。PostgreSQL 18 的 initdb 默认开启 data checksums，pg_rewind 需要它（或者 `wal_log_hints = on`）。PostgreSQL 15–17 要加 `PGSETUP_INITDB_OPTIONS="--data-checksums"`。
+在 pg1 上初始化数据目录。PostgreSQL 18 的 initdb 默认开启 data checksums，pg_rewind 需要它（或者 `wal_log_hints = on`）。两者都没开时，`synod.bootstrap()` 和 `synod.join()` 会拒绝执行。PostgreSQL 15–17 要加 `PGSETUP_INITDB_OPTIONS="--data-checksums"`，或者在下面的配置里加上 `wal_log_hints = on`。
 
 ```bash
 /usr/pgsql-18/bin/postgresql-18-setup initdb
@@ -406,6 +406,8 @@ systemd 在 5 秒后拉起它（`RestartSec`），它以备库启动；集群照
 所有管理命令见 `synod --help`。每条命令都可以用 `-D <数据目录>` 或 `--address <成员组通信地址>` 指定连哪个成员。
 
 ## 常见问题
+
+**`synod.bootstrap()` 或 `synod.join()` 报 `pg_rewind needs data checksums or wal_log_hints`。** 数据目录没有开 data checksums，也没有设 `wal_log_hints = on`。这样故障转移后分叉的成员无法回卷，只能整个重新复制。在 `postgresql.conf` 里加上 `wal_log_hints = on` 并重启，再执行一次。
 
 **`synod.bootstrap()` 或 `synod.join()` 报 `cannot reach 10.0.0.x:7432`。** 本节点的组通信还没起来。刚启动时，后台进程需要一两秒启动 Raft 节点，等 `SELECT raft_state FROM synod.local_status()` 有值后再试。一直不行就看 PostgreSQL 日志：最常见的是 `synod.local_address` 不在回环地址上，又没有配置 `synod.auth_secret_file` 或 mTLS，组通信拒绝启动。按 1.3 节配置密钥后重启。
 

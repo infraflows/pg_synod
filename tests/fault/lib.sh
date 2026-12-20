@@ -241,6 +241,8 @@ listen_addresses = '$(ip_of "$n")'
 port = 5432
 unix_socket_directories = '$WORK/sock$n'
 shared_preload_libraries = 'pg_synod'
+# pg_rewind needs it unless data checksums are on (initdb before PostgreSQL 18).
+wal_log_hints = on
 synod.node_id = $n
 synod.node_name = 'pg$n'
 synod.group_name = 'fault'

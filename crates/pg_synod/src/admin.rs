@@ -108,6 +108,9 @@ fn bootstrap(
         _ => {}
     }
     let member = guc::self_member(Role::Voter).unwrap_or_else(|e| error!("pg_synod: {e}"));
+    if let Some(blocker) = guc::rewind_blocker() {
+        error!("pg_synod: cannot bootstrap: {blocker}");
+    }
     let cluster_id = guc::group_name();
     if cluster_id.is_empty() {
         error!("pg_synod: synod.group_name is not set");
@@ -206,6 +209,9 @@ fn promote_cluster() -> String {
 #[pg_extern]
 fn join(seed: default!(Option<&str>, "NULL"), role: default!(&str, "'voter'")) -> String {
     let member = guc::self_member(parse_role(role)).unwrap_or_else(|e| error!("pg_synod: {e}"));
+    if let Some(blocker) = guc::rewind_blocker() {
+        error!("pg_synod: cannot join: {blocker}");
+    }
     let seeds = match seed {
         Some(seed) => vec![seed.to_owned()],
         None => guc::seeds(),
