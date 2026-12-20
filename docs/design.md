@@ -697,6 +697,21 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 4. 最后一个成员升级后，leader 自动提升集群级别；
 5. 在主库上执行 `ALTER EXTENSION pg_synod UPDATE`，目录变更经流复制到达备库。在此之前，返回类型变了的函数可能报错。主库的 pg_synod 进程发现 SQL 版本落后于库文件时，会在日志里提醒一次。
 
+**发版。** 版本以 tag `v<版本>` 发布，推送 tag 会触发 `.github/workflows/release.yml`：
+
+1. **检查。** tag 必须与 Cargo.toml 的版本一致，该版本必须有冻结的 SQL，`scripts/freeze-check.sh` 必须通过。
+2. **打包。** 在 EL8 容器（`packaging/build.Dockerfile`，glibc 2.28）里为 PostgreSQL 15–18 各构建 x86_64 和 aarch64 两个包（`scripts/package.sh`）。每个包都在对应大版本的官方 postgres 镜像里安装并加载一次，以确认它在构建发行版之外也能用。
+3. **镜像。** 用这些包构建 amd64/arm64 镜像（`packaging/docker/`），用 `tests/docker/run.sh` 测一遍集群，然后推送到 `ghcr.io/infraflows/pg_synod`。
+4. **发布。** 把包和 `SHA256SUMS` 发布为 GitHub Release。
+
+手动运行这个工作流（workflow_dispatch）时只构建和测试，不发布。
+
+发布即冻结。`freeze-check` 拿每个发布 tag 与当前代码比较：tag 里 `crates/pg_synod/sql/` 下的冻结 SQL 和升级脚本、`crates/cluster/tests/fixtures/` 下各级别的 fixture，必须逐字节不变；只允许新增文件。CI 和 `make check` 都会运行这项检查。已发布的版本，`make schema-freeze` 会拒绝重新冻结。所以 0.1.0 发布之后：
+
+- 改 SQL 必须走上文的流程：新版本、升级脚本、新的冻结文件；
+- 新增 Raft 命令，或给已有数据赋予新含义，必须提升 `cluster::LEVEL` 并增加新级别的 fixture；
+- 兼容测试从这时起开始保护已发布的格式。
+
 **尚未完成。**
 
 - 发版检查：用上一个发行版的 tag 构建旧二进制，与新版本组成混合集群，跑一遍故障转移和切换。这一步要等有了第一个发行版之后才能进行。
@@ -705,6 +720,6 @@ GetStatus 由 leader 回答成员心跳状态；其他节点会转发给 leader�
 
 | 阶段 | 内容 |
 |---|---|
-| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式、待重启设置与滚动重启、synod 管理命令、备用集群（跨地域容灾）、WAL 归档跨故障转移不断档、从备份重建成员、归档监控、从备份恢复出新集群（时间点恢复） |
+| 已完成 | Raft 元数据、自动故障转移、quorum sync 自动维护、宽松同步模式、switchover、preflight、clone、status、在线增删成员、Learner/Witness、mTLS、读一致性（BEFORE、读己之写）、逻辑槽故障转移（PG17+）、流控、HTTP 健康端点、libpq 路由、Prometheus 指标、自动重新入组（rewind、重新 clone）、集群级设置下发、多机房 zone 优先级与自动回切、编码版本化与功能级别协商、扩展 SQL 升级脚本与检查、回调与 VIP、集群密钥认证与拒绝不安全监听、HTTP 端点 HTTPS 与来源白名单、故障注入测试、维护模式、待重启设置与滚动重启、synod 管理命令、备用集群（跨地域容灾）、WAL 归档跨故障转移不断档、从备份重建成员、归档监控、从备份恢复出新集群（时间点恢复）、0.1.0 发布（二进制包、Docker 镜像、格式冻结） |
 | 下一步 | 混合版本发版检查（有了第一个发行版之后） |
 | 之后 | K8s Operator |

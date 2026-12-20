@@ -1,4 +1,5 @@
-.PHONY: proto proto-lint fmt lint test pgtest schema-freeze extension-check pg-check matrix e2e fault check
+.PHONY: proto proto-lint fmt lint test pgtest schema-freeze freeze-check extension-check pg-check matrix e2e fault \
+	package image docker-test check
 
 # PostgreSQL major version used by the pg_synod targets; must be initialized with
 # `cargo pgrx init`. Supported: pg15 pg16 pg17 pg18.
@@ -37,7 +38,13 @@ PG_CONFIG = $(shell cargo pgrx info pg-config $(PG))
 # Freezes the extension SQL of the current version (see docs/design.md, section 10). Run it
 # when raising the version, and after each SQL change while that version is unreleased.
 schema-freeze:
+	@if git rev-parse -q --verify "refs/tags/v$(VERSION)" >/dev/null; then \
+		echo "version $(VERSION) is released and its SQL frozen; raise the version first" >&2; exit 1; fi
 	cd crates/pg_synod && cargo pgrx schema $(PG) -o sql/frozen/pg_synod--$(VERSION).sql
+
+# Released SQL, upgrade scripts and data fixtures are unchanged since their release tags.
+freeze-check:
+	scripts/freeze-check.sh
 
 # The SQL of the current version matches its frozen copy, and every older version updates
 # to it exactly like a fresh install.
@@ -74,5 +81,20 @@ fault:
 	install -m 755 target/debug/synod $(FAULT_ROOT)/bin/synod
 	FAULT_ROOT=$(FAULT_ROOT) tests/fault/run.sh $(FAULT)
 
+# Release tarball for PostgreSQL $(PG) in dist/, built in the EL8 build container for this
+# host's architecture (Linux with Docker), then installed and loaded in the postgres image.
+package:
+	scripts/package-docker.sh $(PG:pg%=%) dist
+	scripts/package-smoke.sh dist/pg_synod-$(VERSION)-$(PG)-linux-$$(uname -m).tar.gz
+
+# The image for PostgreSQL $(PG) from the tarball in dist/, tagged pg_synod:$(VERSION)-$(PG).
+image:
+	docker build -f packaging/docker/Dockerfile --build-arg PG_MAJOR=$(PG:pg%=%) \
+		--build-arg VERSION=$(VERSION) -t pg_synod:$(VERSION)-$(PG) .
+
+# A cluster from that image with the example compose file (as root).
+docker-test:
+	IMAGE=pg_synod:$(VERSION)-$(PG) tests/docker/run.sh
+
 # Full local gate.
-check: proto-lint lint test pgtest extension-check
+check: proto-lint freeze-check lint test pgtest extension-check

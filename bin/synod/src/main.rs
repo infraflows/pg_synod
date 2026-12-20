@@ -25,6 +25,7 @@ const USAGE: &str = "\
 usage: synod <command> [options]
 
 commands:
+  version     print the version of synod (also --version)
   preflight -D <pgdata> [--pg-rewind <path>] [--pg-basebackup <path>]
               run before the postmaster starts: rewind the data directory, or copy it
               afresh from the primary, if the pg_synod worker asked for it; a failed
@@ -117,6 +118,10 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help") => {
             println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("version" | "-V" | "--version") => {
+            println!("synod {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Some("preflight") => preflight_command(&args[1..]),

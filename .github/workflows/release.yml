@@ -1,0 +1,155 @@
+# Release: on a tag v<version>, build the binary tarballs for every supported PostgreSQL
+# major version on Linux x86_64 and aarch64, test them, build and test the images, then
+# publish the images to ghcr.io and the tarballs as a GitHub release. Run by hand
+# (workflow_dispatch) it builds and tests everything and publishes nothing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/pg_synod
+  PUBLISH: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  check:
+    name: Version and frozen files
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # freeze-check compares with every earlier release tag.
+          fetch-depth: 0
+      - id: version
+        name: The tag names the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "$PUBLISH" = true ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version in Cargo.toml" >&2
+            exit 1
+          fi
+          test -f "crates/pg_synod/sql/frozen/pg_synod--$version.sql" || {
+            echo "no frozen SQL for $version; run make schema-freeze" >&2
+            exit 1
+          }
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - run: scripts/freeze-check.sh
+
+  package:
+    name: PostgreSQL ${{ matrix.pg }} ${{ matrix.arch }}
+    needs: check
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17, 18]
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build in the EL8 build container
+        run: scripts/package-docker.sh ${{ matrix.pg }} dist
+      - name: Install and load in the postgres image
+        run: scripts/package-smoke.sh dist/pg_synod-*-pg${{ matrix.pg }}-linux-${{ matrix.arch }}.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg_synod-pg${{ matrix.pg }}-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    name: Image for PostgreSQL ${{ matrix.pg }}
+    needs: [check, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 16, 17, 18]
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pg_synod-pg${{ matrix.pg }}-*
+          path: dist
+          merge-multiple: true
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Build for this runner
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          build-args: |
+            PG_MAJOR=${{ matrix.pg }}
+            VERSION=${{ env.VERSION }}
+          load: true
+          tags: pg_synod:test
+      - name: Cluster test with the example compose file
+        run: sudo -E env "PATH=$PATH" IMAGE=pg_synod:test tests/docker/run.sh
+      - name: Tags
+        id: tags
+        run: |
+          tags="$IMAGE:$VERSION-pg${{ matrix.pg }},$IMAGE:pg${{ matrix.pg }}"
+          # The newest PostgreSQL is the default.
+          if [ "${{ matrix.pg }}" = 18 ]; then tags="$tags,$IMAGE:$VERSION,$IMAGE:latest"; fi
+          echo "tags=$tags" >>"$GITHUB_OUTPUT"
+      - if: env.PUBLISH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build for amd64 and arm64${{ env.PUBLISH == 'true' && ' and push' || '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packaging/docker/Dockerfile
+          build-args: |
+            PG_MAJOR=${{ matrix.pg }}
+            VERSION=${{ env.VERSION }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.tags.outputs.tags }}
+
+  release:
+    name: GitHub release
+    needs: [check, package, image]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pg_synod-*
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat ./*.sha256 >SHA256SUMS
+          cat >notes.md <<EOF
+          Binary packages for PostgreSQL 15–18 on Linux x86_64 and aarch64 (glibc 2.28 or
+          newer): unpack and run \`install.sh\` as root, see the README inside.
+
+          Images: \`$IMAGE:$VERSION-pg<major>\` (amd64 and arm64), \`$IMAGE:$VERSION\` for
+          PostgreSQL 18; see docs/docker.md.
+          EOF
+          gh release create "$GITHUB_REF_NAME" --title "pg_synod $VERSION" \
+            --notes-file notes.md ./*.tar.gz SHA256SUMS

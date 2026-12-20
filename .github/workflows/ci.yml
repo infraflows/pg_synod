@@ -26,6 +26,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # freeze-check compares with every release tag.
+          fetch-depth: 0
+      - run: scripts/freeze-check.sh
       - uses: bufbuild/buf-action@v1
         with:
           setup_only: true

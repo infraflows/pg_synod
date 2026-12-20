@@ -1,0 +1,95 @@
+# A three-member pg_synod cluster on one Docker host (see docs/docker.md):
+#
+#   openssl rand -hex 32 > cluster.secret
+#   sudo chown 999:999 cluster.secret && sudo chmod 600 cluster.secret
+#   export POSTGRES_PASSWORD=... REPLICATION_PASSWORD=...
+#   docker compose up -d pg1
+#   docker compose exec pg1 psql -U postgres -c 'SELECT synod.bootstrap()'
+#   docker compose up -d pg2 pg3
+#   docker compose exec pg2 psql -U postgres -c 'SELECT synod.join()'
+#   docker compose exec pg3 psql -U postgres -c 'SELECT synod.join()'
+#
+# synod.local_address must be an IP address, so the members have fixed addresses.
+name: synod
+
+x-member: &member
+  image: ${SYNOD_IMAGE:-ghcr.io/infraflows/pg_synod:pg18}
+  # pg_synod stops the server when it must rewind or recopy it; the next start does that
+  # in synod preflight. A restart policy that also covers clean exits is required.
+  restart: unless-stopped
+  shm_size: 256mb
+  stop_grace_period: 60s
+
+x-env: &env
+  SYNOD_REPLICATION_PASSWORD: ${REPLICATION_PASSWORD:?set REPLICATION_PASSWORD}
+  SYNOD_AUTH_SECRET_FILE: /etc/synod/cluster.secret
+
+services:
+  pg1:
+    <<: *member
+    hostname: pg1
+    environment:
+      <<: *env
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      SYNOD_NODE_ID: "1"
+      SYNOD_NODE_NAME: pg1
+      SYNOD_GROUP_NAME: demo
+      SYNOD_LOCAL_ADDRESS: 172.28.0.11:7432
+      SYNOD_HTTP_ADDRESS: 172.28.0.11:8008
+      SYNOD_REPLICATION_CONNINFO: host=172.28.0.11 port=5432 user=replicator dbname=postgres
+      SYNOD_SEEDS: 172.28.0.11:7432,172.28.0.12:7432,172.28.0.13:7432
+    volumes:
+      - pg1:/var/lib/postgresql
+      - ./cluster.secret:/etc/synod/cluster.secret:ro
+    networks:
+      synod:
+        ipv4_address: 172.28.0.11
+
+  # A new member copies the data directory from the cluster; group name, seeds and the
+  # other shared settings come with the copy.
+  pg2:
+    <<: *member
+    hostname: pg2
+    environment:
+      <<: *env
+      SYNOD_CLONE_FROM: 172.28.0.11:7432
+      SYNOD_NODE_ID: "2"
+      SYNOD_NODE_NAME: pg2
+      SYNOD_LOCAL_ADDRESS: 172.28.0.12:7432
+      SYNOD_HTTP_ADDRESS: 172.28.0.12:8008
+      SYNOD_REPLICATION_CONNINFO: host=172.28.0.12 port=5432 user=replicator dbname=postgres
+    volumes:
+      - pg2:/var/lib/postgresql
+      - ./cluster.secret:/etc/synod/cluster.secret:ro
+    networks:
+      synod:
+        ipv4_address: 172.28.0.12
+
+  pg3:
+    <<: *member
+    hostname: pg3
+    environment:
+      <<: *env
+      SYNOD_CLONE_FROM: 172.28.0.11:7432
+      SYNOD_NODE_ID: "3"
+      SYNOD_NODE_NAME: pg3
+      SYNOD_LOCAL_ADDRESS: 172.28.0.13:7432
+      SYNOD_HTTP_ADDRESS: 172.28.0.13:8008
+      SYNOD_REPLICATION_CONNINFO: host=172.28.0.13 port=5432 user=replicator dbname=postgres
+    volumes:
+      - pg3:/var/lib/postgresql
+      - ./cluster.secret:/etc/synod/cluster.secret:ro
+    networks:
+      synod:
+        ipv4_address: 172.28.0.13
+
+networks:
+  synod:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  pg1:
+  pg2:
+  pg3:

@@ -54,9 +54,27 @@ EL 8、9 上要先执行 `dnf -qy module disable postgresql`，并把上面地�
 
 witness 主机不需要 PostgreSQL。
 
-### 1.2 编译 pg_synod 和 synod
+### 1.2 安装 pg_synod 和 synod
 
-在一台与数据节点相同发行版、装了相同 PostgreSQL 的机器上编译，再把产物拷到各主机。编译机需要 PostgreSQL 的开发包、C 编译器和 libclang：
+[GitHub Releases](https://github.com/infraflows/pg_synod/releases) 为每个 PostgreSQL 大版本提供一个二进制包，包括 Linux x86_64 和 aarch64，需要 glibc 2.28 或更新版本（EL 8 及以上）。包里有扩展（`pg_synod.so`、control 文件和 SQL 脚本）、命令行工具 `synod` 和安装脚本。在每台数据节点上以 root 执行：
+
+```bash
+VERSION=0.1.0
+PKG=pg_synod-$VERSION-pg18-linux-$(uname -m)
+curl -LO https://github.com/infraflows/pg_synod/releases/download/v$VERSION/$PKG.tar.gz
+curl -LO https://github.com/infraflows/pg_synod/releases/download/v$VERSION/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf $PKG.tar.gz
+$PKG/install.sh
+```
+
+`install.sh` 用 `/usr/pgsql-18/bin/pg_config` 找到扩展目录，确认版本是 18，然后把扩展装进去，把 `synod` 装到 `/usr/local/bin`。路径不同时用 `--pg-config` 指定，选项见包里的 README。witness 主机不需要 PostgreSQL，拷贝任意一个包里的 `bin/synod` 即可：
+
+```bash
+install -m 755 $PKG/bin/synod /usr/local/bin/synod
+```
+
+**从源码编译。** 在有 Docker 的 Linux 机器上，在源码目录执行 `make package PG=pg18`，会在 EL8 容器里构建出与发行版相同的包，放在 `dist/`。也可以直接在一台与数据节点相同发行版、装了相同 PostgreSQL 的机器上编译。编译机需要 PostgreSQL 开发包、C 编译器和 libclang：
 
 ```bash
 # postgresql18-devel 的部分依赖在 CRB 仓库里
@@ -66,40 +84,12 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 . "$HOME/.cargo/env"
 cargo install --locked cargo-pgrx --version 0.19.5
 cargo pgrx init --pg18 /usr/pgsql-18/bin/pg_config
-```
-
-进入 pg_synod 源码目录（仓库里的 `rust-toolchain.toml` 会让 rustup 自动装上对应的 Rust 版本），编译：
-
-```bash
+# 在源码目录中；rust-toolchain.toml 会让 rustup 自动装上对应的 Rust 版本
 cargo build --release -p synod
 (cd crates/pg_synod && cargo pgrx package --pg-config /usr/pgsql-18/bin/pg_config)
 ```
 
-得到两样东西：
-
-| 产物 | 位置 | 装到哪里 |
-|---|---|---|
-| 扩展 | `target/release/pg_synod-pg18/usr/pgsql-18/` 下的 `lib/pg_synod.so`、`share/extension/pg_synod*` | 每台数据节点的 PostgreSQL 目录 |
-| 命令行工具 | `target/release/synod` | 每台主机的 `/usr/local/bin/synod`，包括 witness |
-
-```bash
-# 在编译机上，把要分发的文件收到 dist/
-mkdir -p dist
-cp target/release/synod target/release/pg_synod-pg18/usr/pgsql-18/lib/pg_synod.so \
-   target/release/pg_synod-pg18/usr/pgsql-18/share/extension/pg_synod* dist/
-```
-
-把 `dist/` 拷到各主机后，在其中执行：
-
-```bash
-# 每台数据节点
-install -m 755 pg_synod.so "$(/usr/pgsql-18/bin/pg_config --pkglibdir)/"
-install -m 644 pg_synod.control pg_synod--*.sql "$(/usr/pgsql-18/bin/pg_config --sharedir)/extension/"
-# 每台主机，包括 witness
-install -m 755 synod /usr/local/bin/synod
-```
-
-不要把 `pg_synod-pg18` 整个目录树解压到 `/`：那样会把 `/`、`/usr` 等已有目录的属主和权限改成编译机上的。
+扩展在 `target/release/pg_synod-pg18/usr/pgsql-18/` 下，即 `lib/pg_synod.so` 和 `share/extension/pg_synod*`；命令行工具是 `target/release/synod`。把这几个文件拷到各主机，用 `install` 逐个装进 `pg_config --pkglibdir`、`pg_config --sharedir` 下的 `extension/` 和 `/usr/local/bin`。不要把 `pg_synod-pg18` 整个目录树解压到 `/`：那样会把 `/`、`/usr` 等已有目录的属主和权限改成编译机上的。
 
 EL 上 sudo 的 `secure_path` 不含 `/usr/local/bin`，所以下文以 `postgres` 身份运行 synod 时写全路径；只连集群的命令（`synod status`、`synod conninfo` 和管理命令）直接以 root 运行即可。
 

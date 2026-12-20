@@ -1,0 +1,4 @@
+# The image (packaging/docker/Dockerfile) needs only the release tarballs and its entrypoint.
+*
+!dist/*.tar.gz
+!packaging/docker/
